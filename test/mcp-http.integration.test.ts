@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
@@ -43,6 +43,21 @@ describe('Streamable HTTP MCP singleton', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
     });
     expect(unauthorized.status).toBe(401);
+  });
+
+  it('logs the reason for rejected credentials without recording the header', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      expect((await fetch(endpoint)).status).toBe(401);
+      const rejected = await fetch(endpoint, { headers: { Authorization: 'Bearer sample-wrong-value' } });
+      expect(rejected.status).toBe(401);
+      const records = stderr.mock.calls.map(([line]) => String(line)).join('');
+      expect(records).toContain('missing_bearer');
+      expect(records).toContain('invalid_bearer');
+      expect(records).not.toContain('sample-wrong-value');
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it('requires explicit confirmation before requesting a gateway restart', async () => {

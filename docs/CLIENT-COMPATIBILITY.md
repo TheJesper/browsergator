@@ -1,6 +1,6 @@
 # Browsergator client compatibility and configuration
 
-All clients connect to the same gateway process at `http://127.0.0.1:8788/mcp`. Set `BROWSER_GATEWAY_TOKEN` in the environment that starts both the gateway and each client. Do not place the token in a committed file.
+All clients connect to the same gateway process at `http://127.0.0.1:8788/mcp`. The gateway reads `BROWSER_GATEWAY_TOKEN` at startup. Clients must supply the matching bearer. On Windows, Claude Code can read the stored user variable at connection time. Do not place the token in a committed file.
 
 ## Transport matrix
 
@@ -18,7 +18,7 @@ The stdio adapter is only a transport bridge. It opens one upstream MCP client s
 
 ## Shared prerequisite
 
-Set the token in the parent environment before starting clients, or place it in a project-root `.env` file (see `.env.example`).
+The gateway accepts the token from its process environment or project-root `.env` (see `.env.example`). Direct HTTP clients using static headers need the token in their own environment.
 
 ```bash
 # bash / zsh
@@ -55,6 +55,34 @@ required = true
 Codex desktop, CLI, and IDE share this host configuration. In the desktop or IDE UI, choose **Streamable HTTP**, enter the URL above, and configure bearer authentication from `BROWSER_GATEWAY_TOKEN`.
 
 ## Claude Code and Claude subagents
+
+### Windows user-scope setup
+
+Keep the gateway token in the Windows user environment. Install the helper under the same Windows account as the agents. It reads HKCU on every connection and emits the bearer only to Claude. Its destination is restricted to the default loopback MCP URL.
+
+From the Browsergator repository in PowerShell 7.3 or later:
+
+```powershell
+$dir = Join-Path $env:LOCALAPPDATA 'Browsergator'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$helper = Join-Path $dir 'claude-headers.ps1'
+Copy-Item ./scripts/claude-headers.ps1 $helper -Force
+$ps = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+$config = @{
+  type = 'http'
+  url = 'http://127.0.0.1:8788/mcp'
+  headersHelper = '"{0}" -NoLogo -NoProfile -NonInteractive -File "{1}"' -f ($ps.Replace('\','/')), ($helper.Replace('\','/'))
+} | ConvertTo-Json -Compress
+# When migrating an existing Browsergator user entry, first remove that entry:
+# claude mcp remove --scope user browser-gateway
+claude mcp add-json --scope user browser-gateway $config
+claude mcp get browser-gateway
+```
+
+Claude runs [headersHelper](https://code.claude.com/docs/en/mcp#use-dynamic-headers-for-custom-authentication) at connection time, including reconnects. Existing sessions must first load the new registration. Previously copied agent homes need the updated entry as well. If the gateway token itself changes, the gateway process must also load the new value.
+
+### Static-header setup for other environments
+
 
 Use user scope so TeamRoom's isolated Claude homes inherit the entry when they copy `~/.claude.json`. `add-json` avoids the CLI's variadic `--header` parsing and preserves the `${...}` expression for Claude Code to expand at load time:
 
@@ -197,6 +225,8 @@ curl http://127.0.0.1:8788/readyz
 Invoke-RestMethod http://127.0.0.1:8788/healthz
 Invoke-RestMethod http://127.0.0.1:8788/readyz
 ```
+
+A 200 from /healthz verifies the gateway process. A 503 from /readyz identifies a disconnected browser. A 401 from /mcp identifies missing or rejected credentials. Gateway warning logs distinguish missing and invalid bearers without including their values.
 
 Per-client listings:
 

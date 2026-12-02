@@ -80,6 +80,7 @@ export class GatewayHttpServer {
       actualBytes.length !== expectedBytes.length ||
       !timingSafeEqual(actualBytes, expectedBytes)
     ) {
+      log('warn', 'Gateway authentication failed', { reason: actual ? 'invalid_bearer' : 'missing_bearer' });
       res.status(401).json({ error: { code: 'AUTH_REQUIRED', message: 'Valid bearer token required' } });
       return;
     }

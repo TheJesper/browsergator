@@ -45,12 +45,16 @@ Falling back that way is cheap; opening a browser you did not need is not.
 You are the one judging it. Neither tool is banned -- the question is only which one fits the
 page in front of you.
 
-## If the browser is down
+## If the client cannot connect
 
-If `list_tabs` fails with "not connected", or you cannot reach the gateway, the shared Chrome
-is not up. **Do NOT invent your own `chrome --remote-debugging-port` command.** Improvising a
-launch with a different `--user-data-dir` creates a second, conflicting profile and breaks the
-shared setup for everyone.
+Check the loopback gateway before restarting anything.
+
+- GET `http://127.0.0.1:8788/healthz` checks the HTTP service. If the connection is refused, check the gateway service.
+- GET `http://127.0.0.1:8788/readyz` checks Chrome. A 503 here is a reason to run the dedicated launcher below.
+- A 401 on /mcp means the gateway received the request and rejected its bearer. On Windows, Claude's configured headersHelper reads the current user's BROWSER_GATEWAY_TOKEN at each connection. Reconnect browser-gateway and retry list_tabs. An older session or isolated home can still have the previous static-header registration.
+- For immediate access from a session with stale credentials, start an MCP SDK client in the same PowerShell process where you set `$env:BROWSER_GATEWAY_TOKEN = [Environment]::GetEnvironmentVariable('BROWSER_GATEWAY_TOKEN', 'User')`. Use the loopback /mcp endpoint and list_tabs first. Keep the token out of output. See docs/CLIENT-COMPATIBILITY.md for the persistent configuration.
+
+## If Chrome is down
 
 There is exactly ONE way to (re)start the shared Chrome. It is safe to run any number of times
 by any agent -- it does nothing if Chrome is already up (idempotent):

@@ -158,7 +158,7 @@ When you do need a page opened, read, or driven:
   install, no headless Chrome, no \`chrome-devtools-mcp\` plugin) -- a second browser breaks
   the shared session and the coordination guarantees.
 - Endpoint \`http://127.0.0.1:8788/mcp\`, auth \`Authorization: Bearer $BROWSER_GATEWAY_TOKEN\`.
-  If the tools are missing, the gateway is not registered in this client -- see
+  If tools are missing or authentication fails, check client registration and credentials in
   \`docs/CLIENT-COMPATIBILITY.md\` in the Browsergator repo.
 - **Always \`list_tabs\` first.** Never assume a "current tab": every page-scoped call takes
   an explicit \`pageId\`.
@@ -173,8 +173,8 @@ When you do need a page opened, read, or driven:
   shows a login page; only typing into it is blocked. Do not log in by hand -- if an intranet
   site needs auth, it is configured with \`BROWSER_GATEWAY_SITE_AUTH\` in the Browsergator \`.env\`.
 
-Health check: \`curl http://127.0.0.1:8788/healthz\`. If it fails, start the service with
-\`npm run chrome\` and \`npm run serve\` in the Browsergator repo.
+Check /healthz for the gateway and /readyz for Chrome. If /mcp returns 401, refresh the client
+credential. On Windows, the Claude headersHelper reads the stored user token on reconnect.
 ${END}`;
 }
 
