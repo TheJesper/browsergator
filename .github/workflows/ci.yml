@@ -50,6 +50,10 @@ jobs:
         if: runner.os != 'Linux' && matrix.node-version == '22.24.x'
         run: npm run build:tray
 
+      - name: Smoke test packaged native menu
+        if: runner.os != 'Linux' && matrix.node-version == '22.24.x'
+        run: node scripts/smoke-tray.mjs
+
       - name: Upload native menu
         if: runner.os != 'Linux' && matrix.node-version == '22.24.x'
         uses: actions/upload-artifact@v4
