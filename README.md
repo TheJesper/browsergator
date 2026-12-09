@@ -18,23 +18,25 @@ The gateway uses explicit Chrome target IDs as `pageId`, permits parallel work o
 
 Tabs are created as individual tabs. Browsergator must never create a tab group or browser context implicitly; a client must request an explicit grouping feature when one is available. If no grouping request is present, leave Chrome's tab groups unchanged.
 
-## MVP tools
+See the [Windows and macOS hardening and rollout record](docs/HARDENING-2026-12.md) for tested versions, coordination, limits, and recovery.
 
-`list_tabs`, `restart_gateway`, `open_tab`, `create_browser_context`, `dispose_browser_context`, `fetch_rendered_page`, `close_tab`, `navigate`, `click`, `fill`, `wait_for`, `press_key`, `type_text`, `hover`, `click_at`, `drag`, `fill_form`, `handle_dialog`, `snapshot`, `screenshot`, `console_list`, `network_list`, `network_get_response_body`, `claim_tab`, `release_tab`, and `run_atomic`.
+## MCP tools
+
+`list_tabs`, `verify_page`, `get_operation_receipt`, `restart_gateway`, `open_tab`, `create_browser_context`, `dispose_browser_context`, `fetch_rendered_page`, `close_tab`, `navigate`, `click`, `fill`, `wait_for`, `press_key`, `type_text`, `hover`, `click_at`, `drag`, `fill_form`, `handle_dialog`, `snapshot`, `screenshot`, `console_list`, `network_list`, `network_get_response_body`, `claim_tab`, `release_tab`, and `run_atomic`.
 
 ## Requirements
 
-- Node.js 22.12 or newer
+- Node.js 22.13 or newer with `node:sqlite`. The tested Windows version is pinned in `.node-version`.
 - A dedicated Chrome already listening on a loopback CDP URL
 - A long random bearer token
 
-The gateway never launches or stops Chrome.
+By default the gateway can relaunch the dedicated Chrome using its existing profile. Set `BROWSER_GATEWAY_AUTO_LAUNCH_CHROME=0` when an external supervisor owns Chrome.
 
 ## Install and run
 
 ```text
 cd <repo-root>
-npm install
+npm ci
 npm run build
 npm run serve
 ```
@@ -73,12 +75,11 @@ npm run chrome:headless        # or: node scripts/launch-chrome.mjs --headless
 # or set BROWSERGATOR_CHROME_HEADLESS=1
 ```
 
-Headless uses the same isolated profile and debug port; only the window is hidden.
+Headless selects a different Chrome mode. Validate required logins separately during a coordinated mode change.
 
 ## Shared agent browser
 
-Browsergator is designed as one always-on browser that many agents share. The gateway never
-launches Chrome itself -- a dedicated Chrome runs alongside it and the gateway connects over CDP.
+Browsergator is designed as one always-on browser that many agents share. The gateway attaches to the dedicated Chrome over CDP.
 
 Start the dedicated Chrome (idempotent -- does nothing if it is already up):
 
@@ -87,7 +88,7 @@ npm run chrome
 ```
 
 This launches a separate Chrome with an isolated, persistent profile at
-`<home>/.cache/browsergator/chrome-profile` (created automatically, never committed) and a
+`<home>/.cache/browsergator/chrome-profile` (must already exist, configurable using `BROWSER_GATEWAY_CHROME_PROFILE`) and a
 loopback debug port on `127.0.0.1:9222`. It is NOT your everyday Chrome -- Chrome 136+ no longer
 allows remote debugging on the default profile, so a dedicated profile is required. Log in to
 any service once in this browser; the session persists across restarts, so every agent works
@@ -114,7 +115,7 @@ npm run chrome     # safe to run anytime; does nothing if Chrome is already up
 ```
 
 The launcher owns the correct profile (`<home>/.cache/browsergator/chrome-profile`) and starts
-Chrome detached + windowless. The gateway then reconnects on its own within a few seconds --
+Chrome detached and minimized in headful mode. The gateway reconnects with bounded backoff --
 you do NOT restart the gateway to recover from a browser outage. Confirm with:
 
 ```text

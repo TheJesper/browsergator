@@ -38,7 +38,7 @@ describe('CDP browser context and window targeting', () => {
       .mockResolvedValueOnce({ targetInfo: { targetId: 'page-1', type: 'page', title: '', url: 'about:blank' } });
 
     await driver.openTab('about:blank', { browserContextId: 'default' });
-    expect(driver.send).toHaveBeenNthCalledWith(1, 'Target.createTarget', { url: 'about:blank' });
+    expect(driver.send).toHaveBeenNthCalledWith(1, 'Target.createTarget', { url: 'about:blank', background: true });
   });
 
   it('passes context/newWindow and returns authoritative context plus window id', async () => {
@@ -64,7 +64,7 @@ describe('CDP browser context and window targeting', () => {
     await expect(driver.openTab('https://example.com/', { browserContextId: 'ctx-2', newWindow: true }))
       .resolves.toMatchObject({ pageId: 'page-2', browserContextId: 'ctx-2', windowId: 42 });
     expect(driver.send).toHaveBeenNthCalledWith(1, 'Target.createTarget', {
-      url: 'https://example.com/', browserContextId: 'ctx-2', newWindow: true
+      url: 'https://example.com/', browserContextId: 'ctx-2', newWindow: true, background: false
     });
     expect(driver.send).toHaveBeenNthCalledWith(3, 'Browser.getWindowForTarget', { targetId: 'page-2' });
   });

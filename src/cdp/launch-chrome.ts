@@ -9,11 +9,14 @@
 // This is the reusable, server-side counterpart of scripts/launch-chrome.mjs so the
 // driver can ensure its own Chrome on connect and after a crash (self-healing).
 
+import { createConnection } from 'node:net';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
-import { homedir, platform } from 'node:os';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { resolveChrome } from './chrome-paths.js';
+export { resolveChrome } from './chrome-paths.js';
 import { log } from '../core/logger.js';
 
 export interface ChromeLaunchOptions {
@@ -34,6 +37,7 @@ export interface ChromeLaunchOptions {
 const DEFAULT_HOST = '127.0.0.1';
 
 /** Single-flight guard: never spawn two Chromes when concurrent reconnects race. */
+let earliestLaunch = 0;
 let launchInFlight: Promise<boolean> | undefined;
 
 export function defaultProfileDir(): string {
@@ -53,40 +57,6 @@ export async function debugPortAlive(host: string, port: number, timeoutMs = 1_5
   } catch {
     return false;
   }
-}
-
-export function resolveChrome(explicitBin?: string): string | undefined {
-  const envBin = explicitBin ?? process.env['BROWSERGATOR_CHROME_BIN'];
-  if (envBin && existsSync(envBin)) return envBin;
-
-  const os = platform();
-  const candidates: string[] = [];
-  if (os === 'win32') {
-    const pf = process.env['ProgramFiles'] ?? 'C:\\Program Files';
-    const pfx86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
-    const local = process.env['LOCALAPPDATA'] ?? join(homedir(), 'AppData', 'Local');
-    candidates.push(
-      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(pfx86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
-    );
-  } else if (os === 'darwin') {
-    candidates.push(
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
-    );
-  } else {
-    candidates.push(
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium',
-      '/usr/bin/chromium-browser',
-      '/snap/bin/chromium'
-    );
-  }
-  return candidates.find((p) => existsSync(p));
 }
 
 /**
@@ -110,6 +80,16 @@ export async function ensureChrome(options: ChromeLaunchOptions): Promise<boolea
 
 async function launchChrome(options: Required<Pick<ChromeLaunchOptions, 'port' | 'host'>> & ChromeLaunchOptions): Promise<boolean> {
   const { host, port } = options;
+  // A listener that accepts TCP but fails /json/version may be wedged or still starting.
+  // Leave the process alone and let the existing reconnect circuit probe later.
+  const occupied = await new Promise<boolean>(resolve => {
+    const socket = createConnection({ host, port });
+    const finish = (value: boolean) => { socket.destroy(); resolve(value); };
+    socket.once('connect', () => finish(true));
+    socket.once('error', (err: NodeJS.ErrnoException) => finish(err.code !== 'ECONNREFUSED'));
+    socket.setTimeout(1500, () => finish(true));
+  });
+  if (occupied) return false;
   const chrome = resolveChrome(options.bin);
   if (!chrome) {
     log('error', 'Could not find Chrome/Chromium/Edge to auto-launch', {
@@ -119,35 +99,43 @@ async function launchChrome(options: Required<Pick<ChromeLaunchOptions, 'port' |
   }
 
   const profileDir = options.profileDir ?? defaultProfileDir();
-  mkdirSync(profileDir, { recursive: true });
+  if (!existsSync(join(profileDir, 'Local State'))) {
+    log('error', 'Dedicated Chrome profile is unavailable; check the configured profile and volume');
+    return false;
+  }
 
-  const args = [
+  const headless = options.headless ?? process.env['BROWSERGATOR_CHROME_HEADLESS'] === '1';
+  const args = chromeArguments(host, port, profileDir, headless);
+  if (Date.now() < earliestLaunch) return false;
+  earliestLaunch = Date.now() + 60_000;
+  const child = spawn(chrome, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  const launched = await new Promise<boolean>(resolve => {
+    child.once('spawn', () => resolve(true));
+    child.once('error', () => resolve(false));
+  });
+  if (!launched) return false;
+  child.unref();
+  log('info', 'Started dedicated Chrome', { port, headless });
+  const deadline = Date.now() + (options.readyTimeoutMs ?? 15_000);
+  while (Date.now() < deadline) {
+    if (await debugPortAlive(host, port)) return true;
+    await new Promise(r => setTimeout(r, 300));
+  }
+  return false;
+}
+
+export function chromeArguments(host: string, port: number, profileDir: string, headless: boolean): string[] {
+  return [
     `--remote-debugging-port=${port}`,
     `--remote-debugging-address=${host}`,
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-features=Translate,MediaRouter',
-    '--hide-crash-restore-bubble'
+    '--hide-crash-restore-bubble',
+    ...(headless ? ['--headless=new'] : ['--start-minimized']),
+    'about:blank'
   ];
-  const headless = options.headless ?? process.env['BROWSERGATOR_CHROME_HEADLESS'] === '1';
-  if (headless) args.push('--headless=new');
-  args.push('about:blank');
-
-  const child = spawn(chrome, args, { detached: true, stdio: 'ignore', windowsHide: true });
-  child.unref();
-  log('info', 'Auto-launching agent Chrome', { bin: chrome, port, headless, profileDir });
-
-  const deadline = Date.now() + (options.readyTimeoutMs ?? 15_000);
-  while (Date.now() < deadline) {
-    if (await debugPortAlive(host, port)) {
-      log('info', 'Agent Chrome up', { host, port, headless });
-      return true;
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  log('error', 'Agent Chrome started but debug port did not open in time', { pid: child.pid, port });
-  return false;
 }
 
 /** Parse the debug port out of the gateway's browserUrl (default 9222). */

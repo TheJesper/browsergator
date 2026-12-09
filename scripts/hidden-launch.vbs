@@ -6,7 +6,7 @@
 '
 ' Usage (from Task Scheduler action):
 '   Program : wscript.exe
-'   Args    : "<repo>\scripts\hidden-launch.vbs" "<repo>\scripts\<launcher>.mjs" [extra args]
+'   Args    : "<system-disk>\Browsergator\hidden-launch.vbs" "<repo>\scripts\<launcher>.mjs" [extra args]
 '
 ' Arg 0 = absolute path to the .mjs launcher. Args 1..n = passed through to node.
 
@@ -24,6 +24,16 @@ End If
 ' Resolve the node executable: prefer PATH, so nvm4w / fnm / winget all work.
 Dim nodeCmd
 nodeCmd = "node"
+If shell.Environment("PROCESS")("BROWSER_GATEWAY_LOG_DIR") = "" Then shell.Environment("PROCESS")("BROWSER_GATEWAY_LOG_DIR") = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\Browsergator\logs"
+
+' Install THIS wrapper on the system disk; the checkout volume can mount later.
+Dim attempt
+For attempt = 1 To 180
+  If fso.FileExists(args(0)) Then Exit For
+  WScript.Sleep 5000
+Next
+If Not fso.FileExists(args(0)) Then WScript.Quit 3
+If shell.Environment("PROCESS")("BROWSERGATOR_NODE") <> "" Then nodeCmd = shell.Environment("PROCESS")("BROWSERGATOR_NODE")
 
 ' Build a quoted command line: node "<launcher>" <passthrough args...>
 Dim cmd
@@ -32,6 +42,5 @@ For i = 0 To args.Count - 1
   cmd = cmd & " """ & args(i) & """"
 Next
 
-' 0 = hidden window, False = do not wait (fire and forget).
-shell.Run cmd, 0, False
-WScript.Quit 0
+' Wait so the scheduler sees the actual launcher exit code.
+WScript.Quit shell.Run(cmd, 0, True)

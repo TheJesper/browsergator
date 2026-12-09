@@ -57,6 +57,10 @@ export class WebSocketCdpDriver implements BrowserDriver {
   private stopping = false;
   private nextId = 1;
   private reconnectAttempts = 0;
+  private reconnectTotal = 0;
+  private nextProbeAt?: string;
+  private lastProbeAt?: string;
+  private ready = false;
   private waitingLogged = false;
   private browserSessionId?: string;
   private connectedAt?: string;
@@ -119,7 +123,11 @@ export class WebSocketCdpDriver implements BrowserDriver {
 
   status(): BrowserConnectionStatus {
     return {
-      connected: this.isConnected(),
+      connected: this.ready && this.isConnected(),
+      reconnectTotal: this.reconnectTotal,
+      circuitOpen: this.reconnectAttempts >= 5,
+      nextProbeAt: this.nextProbeAt,
+      lastProbeAt: this.lastProbeAt,
       ...(this.browserSessionId ? { browserSessionId: this.browserSessionId } : {}),
       reconnectAttempts: this.reconnectAttempts,
       ...(this.connectedAt ? { connectedAt: this.connectedAt } : {}),
@@ -144,7 +152,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
         type: target.type,
         title: target.title,
         url: target.url,
-        attached: this.sessionByPage.has(target.targetId)
+        attached: this.sessionByPage.has(target.targetId) && !this.attaching.has(target.targetId)
       }));
   }
 
@@ -175,6 +183,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     // so the very first request already carries the configured Authorization header.
     const deferLoad = this.siteAuth.length > 0 && siteAuthRuleFor(this.siteAuth, url, 'Document', undefined) !== undefined;
     const result = await this.send('Target.createTarget', {
+      background: !options.newWindow,
       url: deferLoad ? 'about:blank' : url,
       ...(browserContextId ? { browserContextId } : {}),
       ...(options.newWindow ? { newWindow: true } : {})
@@ -200,7 +209,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     }
     await this.ensureAttached(target);
     if (deferLoad) {
-      await this.send('Page.navigate', { url }, this.requireSession(pageId));
+      await this.send('Page.navigate', { url }, await this.requireSession(pageId));
     }
     const inspected = await this.inspectPage(pageId).catch(() => ({ url, title: '' }));
     let windowId: number | undefined;
@@ -232,7 +241,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     url: string,
     options: NavigationOptions
   ): Promise<NavigationResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     if (this.dialogs.has(pageId)) {
       throw new GatewayError('NEEDS_HUMAN', 'A JavaScript dialog requires human attention', { pageId });
     }
@@ -248,19 +257,19 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async click(pageId: string, locator: ElementLocator): Promise<InteractionResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const result = await this.evaluateInteraction(sessionId, locator, clickAction());
     return interactionResult(pageId, 'click', result);
   }
 
   async fill(pageId: string, locator: ElementLocator, value: string): Promise<InteractionResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const result = await this.evaluateInteraction(sessionId, locator, fillAction(value));
     return interactionResult(pageId, 'fill', result);
   }
 
   async waitFor(pageId: string, options: WaitForOptions): Promise<WaitResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     if (!options.selector && !options.text) {
       throw new GatewayError('INVALID_SELECTOR', 'wait_for requires selector or text');
     }
@@ -289,26 +298,26 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async pressKey(pageId: string, key: string): Promise<{ pageId: string; key: string }> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key }, sessionId);
     await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key }, sessionId);
     return { pageId, key };
   }
 
   async typeText(pageId: string, text: string): Promise<{ pageId: string; textLength: number }> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     await this.send('Input.insertText', { text }, sessionId);
     return { pageId, textLength: text.length };
   }
 
   async hover(pageId: string, locator: ElementLocator): Promise<InteractionResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const result = await this.evaluateInteraction(sessionId, locator, hoverAction());
     return interactionResult(pageId, 'click', result);
   }
 
   async clickAt(pageId: string, x: number, y: number): Promise<{ pageId: string; x: number; y: number }> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId);
     await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, sessionId);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, sessionId);
@@ -316,7 +325,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async drag(pageId: string, from: ElementLocator, to: ElementLocator): Promise<InteractionResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const start = await this.elementCenter(sessionId, from);
     const end = await this.elementCenter(sessionId, to);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x, y: start.y }, sessionId);
@@ -327,7 +336,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async handleDialog(pageId: string, accept: boolean, promptText?: string): Promise<{ pageId: string; accepted: boolean }> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     if (!this.dialogs.has(pageId)) throw new GatewayError('DIALOG_NOT_OPEN', 'No JavaScript dialog is open', { pageId });
     await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText === undefined ? {} : { promptText }) }, sessionId);
     this.dialogs.delete(pageId);
@@ -335,7 +344,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async snapshot(pageId: string, maxNodes: number): Promise<AccessibilitySnapshot> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const result = await this.send('Accessibility.getFullAXTree', {}, sessionId);
     const allNodes = Array.isArray(result['nodes']) ? result['nodes'] : [];
     const nodes = allNodes.slice(0, maxNodes).map((node: Record<string, any>) => ({
@@ -353,7 +362,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async screenshot(pageId: string, options: ScreenshotOptions): Promise<ScreenshotResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const format = options.format ?? 'png';
     const params: Record<string, unknown> = { format, fromSurface: true, captureBeyondViewport: true };
     if (format === 'jpeg' && options.quality !== undefined) params['quality'] = options.quality;
@@ -372,7 +381,14 @@ export class WebSocketCdpDriver implements BrowserDriver {
       params['clip'] = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
     }
 
+    const bounds = clip ?? (await this.send('Page.getLayoutMetrics', {}, sessionId))['cssContentSize'];
+    if (!bounds || !Number.isFinite(bounds.width * bounds.height) || bounds.width * bounds.height > 4_194_304) {
+      throw new GatewayError('INVALID_SCREENSHOT_CLIP', 'Capture exceeds 4 megapixels; request a smaller clip');
+    }
     const result = await this.send('Page.captureScreenshot', params, sessionId);
+    if (typeof result['data'] !== 'string' || result['data'].length > 12 * 1024 * 1024) {
+      throw new GatewayError('INVALID_SCREENSHOT_CLIP', 'Encoded screenshot exceeds 12 MiB');
+    }
     return {
       pageId,
       mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
@@ -382,7 +398,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async getResponseBody(pageId: string, requestId: string): Promise<ResponseBodyResult> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     try {
       const result = await this.send('Network.getResponseBody', { requestId }, sessionId);
       return { body: String(result['body'] ?? ''), base64Encoded: Boolean(result['base64Encoded']) };
@@ -396,7 +412,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async inspectPage(pageId: string): Promise<{ url: string; title: string }> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     const result = await this.send(
       'Runtime.evaluate',
       {
@@ -411,7 +427,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   async evaluate(pageId: string, expression: string, frameUrl?: string, timeoutMs?: number): Promise<unknown> {
-    const sessionId = this.requireSession(pageId);
+    const sessionId = await this.requireSession(pageId);
     // Frame targeting: if frameUrl is given, resolve it to a specific execution context
     // (contextId) so JS runs INSIDE that (possibly cross-origin) iframe, not the top frame.
     let contextId: number | undefined;
@@ -615,7 +631,10 @@ export class WebSocketCdpDriver implements BrowserDriver {
 
   private async connect(): Promise<void> {
     if (this.connectPromise) return this.connectPromise;
-    this.connectPromise = this.connectOnce().finally(() => {
+    this.connectPromise = this.connectOnce().catch(error => {
+      this.socket?.terminate();
+      throw error;
+    }).finally(() => {
       this.connectPromise = undefined;
     });
     return this.connectPromise;
@@ -649,10 +668,15 @@ export class WebSocketCdpDriver implements BrowserDriver {
     if (!metadata.webSocketDebuggerUrl) throw new Error('CDP metadata omitted webSocketDebuggerUrl');
     assertLoopbackWebSocket(metadata.webSocketDebuggerUrl);
 
-    const socket = new WebSocket(metadata.webSocketDebuggerUrl, { perMessageDeflate: false });
+    if (this.stopping) return;
+    const socket = new WebSocket(metadata.webSocketDebuggerUrl, {
+      perMessageDeflate: false, handshakeTimeout: this.commandTimeoutMs, maxPayload: 32 * 1024 * 1024
+    });
     this.socket = socket;
     socket.on('message', (data) => this.handleMessage(data));
-    socket.on('close', (_code, reason) => this.handleDisconnect(reason.toString() || 'socket closed'));
+    socket.on('close', () => {
+      if (socket === this.socket) this.handleDisconnect('socket closed');
+    });
     socket.on('error', (error) => {
       this.lastError = error.message;
     });
@@ -661,8 +685,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
       socket.once('error', reject);
     });
 
-    this.reconnectAttempts = 0;
-    this.waitingLogged = false;
+    this.ready = false;
     this.browserSessionId = randomUUID();
     this.connectedAt = new Date().toISOString();
     this.lastError = undefined;
@@ -677,9 +700,15 @@ export class WebSocketCdpDriver implements BrowserDriver {
     const targets = await this.send('Target.getTargets');
     const infos = Array.isArray(targets['targetInfos']) ? targets['targetInfos'] : [];
     for (const raw of infos) this.upsertTarget(raw as CdpTargetInfo);
-    await Promise.all(
-      [...this.targets.values()].filter((target) => target.type === 'page').map((target) => this.ensureAttached(target))
-    );
+    for (const target of this.targets.values()) {
+      if (target.type === 'page') void this.ensureAttached(target).catch(error => this.recordError(error));
+    }
+    if (this.stopping || this.socket !== socket || !this.isConnected()) throw new Error('CDP connection closed during setup');
+    this.ready = true;
+    this.reconnectAttempts = 0;
+    this.nextProbeAt = undefined;
+    this.lastProbeAt = new Date().toISOString();
+    this.waitingLogged = false;
     this.emitEvent('lifecycle', 'Browser.connected', undefined, {
       browserSessionId: this.browserSessionId,
       version: this.version
@@ -700,11 +729,15 @@ export class WebSocketCdpDriver implements BrowserDriver {
   private startHealthPing(): void {
     this.stopHealthPing();
     if (this.healthPingMs <= 0) return;
+    let pending = false;
+    const generationSocket = this.socket;
     this.healthTimer = setInterval(() => {
-      if (!this.isConnected()) return;
+      if (pending || this.socket !== generationSocket || !this.isConnected()) return;
+      pending = true;
       void this.send('Browser.getVersion')
-        .then(() => undefined)
+        .then(() => { if (this.socket === generationSocket) this.lastProbeAt = new Date().toISOString(); })
         .catch((error) => {
+          if (this.socket !== generationSocket || this.stopping) return;
           log('warn', 'Health ping failed; forcing reconnect', {
             error: error instanceof Error ? error.message : String(error)
           });
@@ -719,7 +752,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
           } else {
             this.handleDisconnect('health ping failed');
           }
-        });
+        }).finally(() => { pending = false; });
     }, this.healthPingMs);
     this.healthTimer.unref();
   }
@@ -772,7 +805,11 @@ export class WebSocketCdpDriver implements BrowserDriver {
     if (method === 'Target.detachedFromTarget') {
       const detachedSession = String(params['sessionId']);
       const pageId = this.pageBySession.get(detachedSession);
-      if (pageId) this.sessionByPage.delete(pageId);
+      if (pageId && this.sessionByPage.get(pageId) === detachedSession) {
+        this.sessionByPage.delete(pageId);
+        this.contextsByPage.delete(pageId);
+        this.activeRequests.delete(pageId);
+      }
       this.pageBySession.delete(detachedSession);
       if (pageId) this.emitEvent('lifecycle', method, pageId, params);
       return;
@@ -788,7 +825,8 @@ export class WebSocketCdpDriver implements BrowserDriver {
 
     if (method === 'Network.requestWillBeSent') {
       const requests = this.activeRequests.get(pageId) ?? new Set<string>();
-      requests.add(String(params['requestId']));
+      if (requests.size < 4096) requests.add(String(params['requestId']));
+      else requests.add('__overflow__');
       this.activeRequests.set(pageId, requests);
     } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
       this.activeRequests.get(pageId)?.delete(String(params['requestId']));
@@ -803,7 +841,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
         // De-dup by contextId, then record url (origin) + name so frameUrl can resolve it.
         const next = list.filter((c) => c.contextId !== ctx.id);
         next.push({ contextId: ctx.id, url: String(ctx.origin ?? ''), name: String(ctx.name ?? '') });
-        this.contextsByPage.set(pageId, next);
+        this.contextsByPage.set(pageId, next.slice(-256));
       }
     } else if (method === 'Runtime.executionContextDestroyed') {
       const destroyedId = Number(params['executionContextId']);
@@ -835,13 +873,17 @@ export class WebSocketCdpDriver implements BrowserDriver {
     const current = this.attaching.get(target.targetId);
     if (current) return current;
     if (this.sessionByPage.has(target.targetId)) return Promise.resolve();
-    const attaching = this.attach(target).finally(() => this.attaching.delete(target.targetId));
+    const attaching = this.attach(target).finally(() => {
+      if (this.attaching.get(target.targetId) === attaching) this.attaching.delete(target.targetId);
+    });
     this.attaching.set(target.targetId, attaching);
     return attaching;
   }
 
   private async attach(target: CdpTargetInfo): Promise<void> {
+    const generation = this.socket;
     const result = await this.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    if (this.socket !== generation || !this.targets.has(target.targetId)) throw new Error('Target changed during attachment');
     const sessionId = String(result['sessionId']);
     this.sessionByPage.set(target.targetId, sessionId);
     this.pageBySession.set(sessionId, target.targetId);
@@ -862,7 +904,14 @@ export class WebSocketCdpDriver implements BrowserDriver {
           patterns: this.siteAuth.map((rule) => ({ urlPattern: `${rule.origin}/*`, requestStage: 'Request' }))
         }, sessionId)]
         : [])
-    ]);
+    ]).catch(error => {
+      if (this.socket === generation && this.sessionByPage.get(target.targetId) === sessionId) {
+        this.sessionByPage.delete(target.targetId);
+        this.pageBySession.delete(sessionId);
+        void this.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
+      }
+      throw error;
+    });
     this.emitEvent('lifecycle', 'Target.attached', target.targetId, { title: target.title, url: target.url });
   }
 
@@ -898,6 +947,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     timeoutMs?: number
   ): Promise<Record<string, any>> {
     this.assertConnected();
+    if (this.pending.size >= 512) throw new GatewayError('QUEUE_FULL', 'Too many outstanding CDP commands');
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) });
     const cmdTimeout = timeoutMs ?? this.commandTimeoutMs;
@@ -921,7 +971,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     const deadline = Date.now() + options.timeoutMs;
     let idleSince: number | undefined;
     while (Date.now() < deadline) {
-      const sessionId = this.requireSession(pageId);
+      const sessionId = await this.requireSession(pageId);
       const result = await this.send(
         'Runtime.evaluate',
         { expression: 'document.readyState', returnByValue: true },
@@ -953,8 +1003,9 @@ export class WebSocketCdpDriver implements BrowserDriver {
     return tab;
   }
 
-  private requireSession(pageId: string): string {
-    this.requireTab(pageId);
+  private async requireSession(pageId: string): Promise<string> {
+    const target = this.requireTab(pageId);
+    await this.ensureAttached(target);
     const sessionId = this.sessionByPage.get(pageId);
     if (!sessionId) throw new GatewayError('TAB_NOT_FOUND', 'The page target is not attached', { pageId });
     return sessionId;
@@ -981,6 +1032,9 @@ export class WebSocketCdpDriver implements BrowserDriver {
     this.targets.clear();
     this.sessionByPage.clear();
     this.pageBySession.clear();
+    this.ready = false;
+    this.attaching.clear();
+    this.contextsByPage.clear();
     this.activeRequests.clear();
     this.dialogs.clear();
     this.rejectPending(new GatewayError('BROWSER_DISCONNECTED', 'Chrome CDP connection closed'));
@@ -991,7 +1045,10 @@ export class WebSocketCdpDriver implements BrowserDriver {
   private scheduleReconnect(): void {
     if (this.stopping || this.reconnectTimer) return;
     this.reconnectAttempts += 1;
-    const delayMs = Math.min(10_000, 250 * 2 ** Math.min(this.reconnectAttempts - 1, 6));
+    this.reconnectTotal++;
+    const base = this.reconnectAttempts >= 5 ? 60_000 : 500 * 2 ** (this.reconnectAttempts - 1);
+    const delayMs = Math.ceil(base * (0.75 + Math.random() * 0.25));
+    this.nextProbeAt = new Date(Date.now() + delayMs).toISOString();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.connect().catch((error) => {

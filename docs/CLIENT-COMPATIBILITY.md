@@ -241,70 +241,52 @@ Only one gateway service should listen on port 8788. Client and adapter process 
 
 ## Persistent service (per OS)
 
-The gateway runs in the foreground under `npm run serve` (or `node scripts/run-gateway.mjs`). For a long-lived service, use the native supervisor for your OS. All three point at the same portable launcher and read the token from the environment or a `.env` file.
+The gateway supervisor can recover the existing dedicated Chrome when its endpoint disappears. Configure a single gateway service under the user who owns the profile. An occupied but unresponsive CDP port enters reconnect backoff. Preserve the existing profile and persistent data path across releases. Set `BROWSER_GATEWAY_AUTO_LAUNCH_CHROME=0` when another supervisor owns Chrome.
 
-For the full "always-on shared browser", register TWO services on each OS -- one for the dedicated Chrome (`scripts/launch-chrome.mjs`) and one for the gateway (`scripts/run-gateway.mjs`). The Chrome launcher is idempotent and creates its isolated profile automatically under `<home>/.cache/browsergator/chrome-profile`.
+### Windows — Task Scheduler
 
-### Windows -- Task Scheduler (windowless)
-
-Run both launchers at logon. To avoid a console window flashing (Task Scheduler runs `node.exe`, a console app), route through `wscript.exe` + `scripts/hidden-launch.vbs`, which starts `node <launcher>` with a hidden window. Set the tasks `-Hidden` as well.
+Copy the wrapper to the system volume during a coordinated installation. Use an interactive, least-privilege logon task for the profile owner. The wrapper starts the child hidden, waits up to 15 minutes for the release volume and returns its exit code. Configure the absolute Node executable using the user environment variable `BROWSERGATOR_NODE`. Resolve the release path on installation day.
 
 ```powershell
-$wscript   = "$env:SystemRoot\System32\wscript.exe"
-$vbs       = "<repo>\scripts\hidden-launch.vbs"
-$trigger   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$release = (Resolve-Path '.').Path
+$boot = Join-Path $env:LOCALAPPDATA 'Browsergator'
+New-Item -ItemType Directory -Force $boot | Out-Null
+$vbs = Join-Path $boot 'hidden-launch.vbs'
+Copy-Item -LiteralPath (Join-Path $release 'scripts\hidden-launch.vbs') -Destination $vbs
+$launcher = Join-Path $release 'scripts\run-gateway.mjs'
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument ('"{0}" "{1}"' -f $vbs,$launcher) -WorkingDirectory $boot
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-
-# Dedicated Chrome
-Register-ScheduledTask -TaskName 'BrowsergatorChrome' -Force `
-  -Action (New-ScheduledTaskAction -Execute $wscript -Argument "`"$vbs`" `"<repo>\scripts\launch-chrome.mjs`"" -WorkingDirectory '<repo>') `
-  -Trigger $trigger -Principal $principal `
-  -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -Hidden -ExecutionTimeLimit (New-TimeSpan -Minutes 2))
-
-# Gateway (restart on failure)
-Register-ScheduledTask -TaskName 'BrowsergatorGateway' -Force `
-  -Action (New-ScheduledTaskAction -Execute $wscript -Argument "`"$vbs`" `"<repo>\scripts\run-gateway.mjs`"" -WorkingDirectory '<repo>') `
-  -Trigger $trigger -Principal $principal `
-  -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -Hidden -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero))
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -Hidden -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName 'BrowsergatorGateway' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) -Principal $principal -Settings $settings
 ```
 
-Both tasks ignore duplicate starts; the gateway's singleton lock prevents a second live instance.
+Export existing tasks before replacing them in a maintenance window. Use a local absolute path or a UNC accessible to that user if the drive letter is only mapped in another logon session. Child logs rotate in `%LOCALAPPDATA%\Browsergator\logs`.
 
-### macOS -- launchd (user agent)
+### macOS — user LaunchAgent
 
-Create `~/Library/LaunchAgents/com.browsergator.gateway.plist`:
+Save the following as `~/Library/LaunchAgents/com.browsergator.gateway.plist`. Replace each example absolute path. Use the existing profile and persistent data directory, and place the existing gateway credentials in the gateway's protected environment or release-root `.env`. launchd does not expand shell substitutions here. The supervisor resolves the release root from its own script path.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-  <dict>
-    <key>Label</key><string>com.browsergator.gateway</string>
-    <key>ProgramArguments</key>
-    <array>
-      <string>/usr/bin/env</string>
-      <string>node</string>
-      <string><repo-root>/scripts/run-gateway.mjs</string>
-    </array>
-    <key>WorkingDirectory</key><string><repo-root></string>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><true/>
-    <key>StandardOutPath</key><string><repo-root>/.data/service.stdout.log</string>
-    <key>StandardErrorPath</key><string><repo-root>/.data/service.stderr.log</string>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.browsergator.gateway</string>
+  <key>ProgramArguments</key><array>
+    <string>/absolute/path/to/node</string>
+    <string>/absolute/path/to/release/scripts/run-gateway.mjs</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>BROWSER_GATEWAY_CHROME_PROFILE</key><string>/absolute/path/to/existing/profile</string>
+    <key>BROWSER_GATEWAY_DATA_DIR</key><string>/absolute/path/to/persistent/data</string>
+    <key>BROWSER_GATEWAY_LOG_DIR</key><string>/absolute/path/to/service/logs</string>
   </dict>
-</plist>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+</dict></plist>
 ```
 
-Load and start it:
-
-```bash
-launchctl load ~/Library/LaunchAgents/com.browsergator.gateway.plist
-launchctl start com.browsergator.gateway
-```
-
-The token comes from a project-root `.env` file (loaded by the gateway). launchd does not read your login shell profile, so do not rely on an exported shell variable here.
-
-For the shared browser, add a second agent `com.browsergator.chrome` with `ProgramArguments = [/usr/bin/env, node, <repo>/scripts/launch-chrome.mjs]`, `RunAtLoad`, `KeepAlive`. It creates its isolated profile under `~/.cache/browsergator/chrome-profile` on first run.
+Validate with `plutil -lint`, then use `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.browsergator.gateway.plist` in the maintenance window. Check `launchctl print gui/$(id -u)/com.browsergator.gateway` and the authenticated browser diagnostics. Live macOS verification is pending.
 
 ### Linux -- systemd (user service)
 
@@ -335,11 +317,6 @@ systemctl --user status browsergator.service
 ```
 
 Adjust the `node` path to match your install (e.g. an nvm/fnm shim). The gateway's singleton lock still guarantees one live instance.
-
-For the shared browser, add a second unit `browsergator-chrome.service` with
-`ExecStart=/usr/bin/node <repo>/scripts/launch-chrome.mjs` and `Restart=on-failure`. It creates
-its isolated profile under `~/.cache/browsergator/chrome-profile` on first run and is idempotent.
-
 
 ## Verification record
 

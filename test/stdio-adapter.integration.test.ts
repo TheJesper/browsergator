@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -59,7 +59,21 @@ describe('stateless stdio adapter', () => {
       }
     });
     expect(result.isError).not.toBe(true);
-  }, 15_000);
+    // Keep the downstream stdio client alive while the upstream forgets every session.
+    await http.close();
+    http = new GatewayHttpServer(gateway, config);
+    await http.listen(address.port);
+    const click = vi.spyOn(gateway.driver, 'click');
+    const expired = await client.callTool({ name: 'click', arguments: {
+      pageId:'p1', selector:'button', agentId:'a', taskId:'t', leaseOwnerId:'o'
+    } }).catch(() => undefined);
+    expect(expired?.isError ?? true).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const recovered = await client.callTool({name:'list_tabs',arguments:{}});
+    expect(recovered.isError).not.toBe(true);
+    expect(click).not.toHaveBeenCalled();
+    expect(recovered.structuredContent).toMatchObject({items:[{pageId:'p1'}]});
+  }, 20_000);
 });
 
 function stringEnvironment(): Record<string, string> {

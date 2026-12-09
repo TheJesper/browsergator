@@ -1,7 +1,8 @@
+import { VERSION } from './version.js';
 import { pathToFileURL } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -18,35 +19,81 @@ export async function runStdioAdapter(options = optionsFromEnvironment()): Promi
   assertLoopbackHttp(options.endpoint);
   if (!options.token) throw new Error('BROWSER_GATEWAY_TOKEN is required');
 
-  const upstreamTransport = new StreamableHTTPClientTransport(options.endpoint, {
-    requestInit: { headers: { Authorization: `Bearer ${options.token}` } }
-  });
-  const upstream = new Client({ name: 'browser-gateway-stdio-adapter', version: '0.2.0' });
-  await upstream.connect(upstreamTransport);
+  // Reconnect only on demand. A lost reply can mean Chrome already performed the action.
+  let current: Client | undefined;
+  let opening: Promise<Client> | undefined;
+  let closing = false;
+  let failures = 0;
+  let nextAttempt = 0;
+  function backoff() {
+    failures++;
+    const base = failures >= 5 ? 60000 : 250 * 2 ** (failures - 1);
+    nextAttempt = Date.now() + Math.ceil(base * (0.75 + Math.random() / 4));
+  }
+  async function connect() {
+    if (closing) throw new Error('Adapter is closing');
+    if (current) return current;
+    if (opening) return opening;
+    if (Date.now() < nextAttempt) throw new Error('Gateway reconnect cooldown; try again shortly');
+    opening = (async () => {
+      const client = new Client({ name: 'browser-gateway-stdio-adapter', version: VERSION });
+      const transport = new StreamableHTTPClientTransport(options.endpoint, {
+        requestInit: { headers: { Authorization: `Bearer ${options.token}` } },
+        reconnectionOptions: { initialReconnectionDelay: 500, maxReconnectionDelay: 4000,
+          reconnectionDelayGrowFactor: 2, maxRetries: 2 }
+      });
+      try {
+        await client.connect(transport, { timeout: 8000 });
+        if (closing) throw new Error('Adapter is closing');
+        current = client;
+        return client;
+      } catch {
+        backoff();
+        await client.close().catch(() => undefined);
+        throw new Error('Gateway handshake failed; check readiness and credentials');
+      }
+    })().finally(() => { opening = undefined; });
+    return opening;
+  }
+
+  async function forward<T>(call: (client: Client) => Promise<T>, mutationPossible: boolean) {
+    const client = await connect();
+    try {
+      const value = await call(client);
+      if (client === current) failures = 0;
+      return value;
+    } catch (error) {
+      if (client === current) {
+        current = undefined;
+        backoff();
+        await client.close().catch(() => undefined);
+      }
+      const expired = error instanceof StreamableHTTPError && error.code === 404;
+      throw new Error(expired ? 'Gateway session expired; next request negotiates a fresh session'
+        : mutationPossible ? 'Outcome unknown; inspect the operation receipt before retrying'
+        : 'Gateway unavailable; next request negotiates a fresh session', { cause: error });
+    }
+  }
 
   const server = new Server(
-    { name: 'browser-gateway-stdio-adapter', version: '0.2.0' },
+    { name: 'browser-gateway-stdio-adapter', version: VERSION },
     { capabilities: { tools: {} }, instructions: ADAPTER_INSTRUCTIONS }
   );
-  server.setRequestHandler(ListToolsRequestSchema, async (request) =>
-    upstream.listTools(request.params)
-  );
-  server.setRequestHandler(CallToolRequestSchema, async (request) =>
-    upstream.callTool(request.params)
-  );
-  // Guard: on Node 24 / Windows the Streamable HTTP (SSE) transport can hit a
-  // libuv "UV_HANDLE_CLOSING" assertion if its async handle is closed twice.
-  // Close the upstream at most once, and never re-enter from onclose + signals.
-  let upstreamClosed = false;
-  const closeUpstreamOnce = async (): Promise<void> => {
-    if (upstreamClosed) return;
-    upstreamClosed = true;
-    await upstream.close().catch((error) => writeError(error));
-  };
+  server.setRequestHandler(ListToolsRequestSchema, request => forward(client => client.listTools(request.params), false));
+  server.setRequestHandler(CallToolRequestSchema, request => forward(client => client.callTool(request.params), true));
 
-  server.onclose = () => {
-    void closeUpstreamOnce();
+  const closeUpstreamOnce = async () => {
+    if (closing) return;
+    closing = true;
+    const client = current;
+    current = undefined;
+    if (client) {
+      const transport = client.transport as StreamableHTTPClientTransport | undefined;
+      await transport?.terminateSession().catch(() => undefined);
+      await client.close().catch(() => undefined);
+    }
   };
+  server.onclose = () => { void closeUpstreamOnce(); };
 
   const stdio = new StdioServerTransport();
   const shutdown = async (): Promise<void> => {

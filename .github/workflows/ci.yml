@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        node-version: ['22.12.x', '24.x']
+        node-version: ['22.24.x', '24.x']
 
     steps:
       - name: Checkout

@@ -1,4 +1,7 @@
 export type GatewayErrorCode =
+  | 'QUEUE_FULL'
+  | 'OUTCOME_UNKNOWN'
+  | 'OPERATION_RECORDED'
   | 'TAB_NOT_FOUND'
   | 'TAB_PROTECTED'
   | 'LEASE_CONFLICT'

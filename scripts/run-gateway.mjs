@@ -5,6 +5,8 @@
 // gateway in the foreground so it lives with the terminal (Ctrl+C stops it).
 // No hardcoded interpreter path, no shell string interpolation, no shell: true.
 
+import { Writable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -33,24 +35,51 @@ const nodeBin = process.execPath;
 const args = dev ? ['--import', 'tsx', entry] : [entry];
 let stopping = false;
 let child;
+let lastRestart = 0;
 
+const logDir = process.env.BROWSER_GATEWAY_LOG_DIR;
+const files = [];
+if (logDir) {
+  const { RotatingFile } = await import('../dist/core/rotating-file.js');
+  for (const name of ['service.stdout.log', 'service.stderr.log']) {
+    const file = new RotatingFile(join(logDir, name));
+    await file.initialize();
+    files.push(file);
+  }
+}
 const startChild = () => {
   child = spawn(nodeBin, args, {
     cwd: root,
-    stdio: 'inherit', // foreground; logs stream to the terminal
+    windowsHide: true,
+    stdio: logDir ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     env: { ...process.env, BROWSER_GATEWAY_SUPERVISED: '1' }
+  });
+  const writes = files.map((file, i) => {
+    const sink = new Writable({ write(chunk, _encoding, done) {
+      file.append(chunk).then(() => done(), done);
+    } });
+    const output = i === 0 ? child.stdout : child.stderr;
+    output.pipe(sink);
+    return finished(sink).catch(() => {
+      // Continue draining the child if the log volume becomes unavailable.
+      output.resume();
+      console.error('[run-gateway] Service log unavailable');
+    });
   });
   child.once('error', (error) => {
     console.error(`[run-gateway] Failed to start gateway: ${error.message}`);
     process.exit(1);
   });
-  child.once('exit', (code, signal) => {
+  child.once('close', async (code, signal) => {
+    await Promise.all(writes);
     if (stopping) {
       process.exit(signal ? 1 : code ?? 0);
       return;
     }
     if (!signal && code === 75) {
       console.error('[run-gateway] Gateway requested restart; reconnecting to the same Chrome/CDP endpoint');
+      if (Date.now() - lastRestart < 30000) { process.exit(1); return; }
+      lastRestart = Date.now();
       startChild();
       return;
     }

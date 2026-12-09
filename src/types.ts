@@ -42,6 +42,10 @@ export interface BrowserConnectionStatus {
   connected: boolean;
   browserSessionId?: string;
   reconnectAttempts: number;
+  reconnectTotal?: number;
+  nextProbeAt?: string;
+  circuitOpen?: boolean;
+  lastProbeAt?: string;
   connectedAt?: string;
   lastDisconnectedAt?: string;
   lastError?: string;

@@ -1,3 +1,4 @@
+import { VERSION } from './version.js';
 import { createHash } from 'node:crypto';
 
 import type { GatewayConfig } from './config.js';
@@ -37,6 +38,7 @@ export interface MutationMetadata {
   context: AgentContext;
   leaseId?: string;
   idempotencyKey?: string;
+  accountScope?: string;
 }
 
 export interface RunAtomicInput {
@@ -44,6 +46,7 @@ export interface RunAtomicInput {
   context: AgentContext;
   idempotencyKey: string;
   leaseTtlMs?: number;
+  accountScope?: string;
   action: {
     type: 'navigate';
     url: string;
@@ -73,7 +76,12 @@ export class BrowserGateway {
   readonly queue = new PerTabFifo();
   readonly policy: ProtectedTabPolicy;
   readonly environment = new EnvironmentPolicy();
-  private readonly idempotency = new IdempotencyStore();
+  private readonly ownedPages: Map<string, string>;
+  private openingPages = 0;
+  private readonly observed = new Set<string>();
+  private lastVerified?: { action: string; at: string; pageId?: string; browserSessionId?: string };
+  private lastFailure?: { action: string; code: string; at: string };
+  private readonly heavyReads = new PerTabFifo(4, 64, 8);
   private readonly consoleEvents = new Map<string, RingBuffer<BrowserEvent>>();
   private readonly networkEvents = new Map<string, RingBuffer<BrowserEvent>>();
   private readonly lifecycleEvents = new Map<string, RingBuffer<BrowserEvent>>();
@@ -86,8 +94,10 @@ export class BrowserGateway {
   constructor(
     readonly config: GatewayConfig,
     readonly driver: BrowserDriver,
-    private readonly audit: AuditSink
+    private readonly audit: AuditSink,
+    private readonly idempotency = new IdempotencyStore()
   ) {
+    this.ownedPages = this.idempotency.pageOwners();
     this.leases = new LeaseManager(config.leaseTtlMs, config.maxLeaseTtlMs);
     this.policy = new ProtectedTabPolicy(config.protectedPatterns, new Set(config.protectedAgents));
   }
@@ -107,13 +117,17 @@ export class BrowserGateway {
     if (this.contextCleanupTimer) clearInterval(this.contextCleanupTimer);
     this.contextCleanupTimer = undefined;
     await this.driver.stop();
+    this.idempotency.close();
   }
 
   status(): Record<string, unknown> {
     return {
       service: 'browser-gateway',
-      version: '0.2.0',
+      version: VERSION,
       browser: this.driver.status(),
+      nodeVersion: process.version, memory: process.memoryUsage(),
+      mutations: this.queue.status(), heavyReads: this.heavyReads.status(),
+      lastVerified: this.lastVerified ?? null, lastFailure: this.lastFailure ?? null,
       leases: this.leases.list().length,
       observedPages: new Set([
         ...this.consoleEvents.keys(),
@@ -123,8 +137,58 @@ export class BrowserGateway {
     };
   }
 
+  async verifyPage(pageId: string, generation: string, expectedUrl: string, selector: string, loginSelector?: string, browserContextId?: string) {
+    const expected = new URL(expectedUrl);
+    const checkGeneration = () => {
+      if (!this.driver.status().connected || this.driver.status().browserSessionId !== generation) {
+        this.lastFailure = { action: 'verify_page', code: 'BROWSER_DISCONNECTED', at: new Date().toISOString() };
+        throw new GatewayError('BROWSER_DISCONNECTED', 'Relist tabs and verify the current generation');
+      }
+    };
+    checkGeneration();
+    const tab = await this.requireTab(pageId);
+    if (browserContextId && tab.browserContextId !== browserContextId) {
+      this.lastFailure = { action: 'verify_page', code: 'UNEXPECTED_CONTEXT', at: new Date().toISOString() };
+      return { verified: false, state: 'unexpected_context', pageId };
+    }
+    if (new URL(tab.url).origin !== expected.origin) {
+      this.lastFailure = { action: 'verify_page', code: 'UNEXPECTED_ORIGIN', at: new Date().toISOString() };
+      return { verified: false, state: 'unexpected_origin', pageId };
+    }
+    const expression = `(() => {
+      const visible = selector => {
+        if (!selector) return false;
+        const el = document.querySelector(selector);
+        return Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+      };
+      if (location.origin !== ${JSON.stringify(expected.origin)}) return 'unexpected_origin';
+      if (visible(${JSON.stringify(loginSelector ?? '')})) return 'login_required';
+      if (location.href !== ${JSON.stringify(expected.href)}) return 'unexpected_url';
+      return visible(${JSON.stringify(selector)}) ? 'verified' : 'marker_missing';
+    })()`;
+    const state = await this.heavyReads.enqueue(pageId, () => {
+      checkGeneration();
+      return this.driver.evaluate(pageId, expression);
+    }).catch(error => {
+      this.lastFailure = { action: 'verify_page', code: asGatewayError(error).code, at: new Date().toISOString() };
+      throw error;
+    });
+    checkGeneration();
+    const at = new Date().toISOString();
+    if (state === 'verified') this.lastVerified = { action: 'verify_page', at, pageId, browserSessionId: generation };
+    else this.lastFailure = { action: 'verify_page', code: String(state), at };
+    return { verified: state === 'verified', state, pageId, browserSessionId: generation, checkedAt: at };
+  }
+
   async listTabs(agentId?: string, browserContextId?: string): Promise<TabView[]> {
+    const previous = [...this.ownedPages.keys()];
+    const before = this.driver.status();
     const tabs = await this.driver.listTabs();
+    const liveIds = new Set(tabs.map(t => t.pageId));
+    const after = this.driver.status();
+    if (before.connected && after.connected && before.browserSessionId === after.browserSessionId) {
+      for (const id of previous) if (!liveIds.has(id)) this.forgetPageOwner(id);
+    }
     const browserSessionId = this.driver.status().browserSessionId;
     return tabs.filter((tab) => !browserContextId || tab.browserContextId === browserContextId).map((tab) => {
       const decision = this.policy.inspect(tab.url, agentId);
@@ -140,11 +204,18 @@ export class BrowserGateway {
   }
 
   async openTab(url: string, metadata: MutationMetadata, options: OpenTabOptions = {}): Promise<DriverTab> {
-    const operation = async (): Promise<DriverTab> => {
+    const operation = async (accepted: () => void): Promise<DriverTab> => {
       this.policy.assertMutationAllowed(url, metadata.context.agentId);
       this.assertContextAccess(options.browserContextId, metadata.context.agentId);
+      if (this.ownedPages.size + this.openingPages >= 1024) {
+        throw new GatewayError('QUEUE_FULL', 'Managed page limit reached; list and release unused pages first');
+      }
+      this.openingPages++;
       try {
+        accepted();
         const tab = await this.driver.openTab(url, options);
+        this.ownedPages.set(tab.pageId, metadata.context.agentId);
+        this.idempotency.setPageOwner(tab.pageId, metadata.context.agentId);
         await this.writeAudit('open_tab', 'success', metadata.context, tab.pageId, {
           destinationOrigin: safeOrigin(url),
           ...(options.browserContextId ? { browserContextId: options.browserContextId } : {}),
@@ -156,9 +227,13 @@ export class BrowserGateway {
           destinationOrigin: safeOrigin(url)
         });
         throw error;
+      } finally {
+        this.openingPages--;
       }
     };
-    return this.idempotent(metadata, { url, ...options }, operation);
+    return this.idempotent(metadata, { action: 'open_tab', url, ...options }, accepted =>
+      this.queue.enqueue('open:' + metadata.context.agentId, () => operation(accepted),
+        metadata.accountScope ? 'account:' + metadata.accountScope : undefined, metadata.context.agentId));
   }
 
   async createBrowserContext(
@@ -211,7 +286,9 @@ export class BrowserGateway {
     }
     const pages = (await this.driver.listTabs()).filter((tab) => tab.browserContextId === browserContextId);
     const active = pages.map((tab) => this.leases.get(tab.pageId)).filter((lease): lease is NonNullable<typeof lease> => Boolean(lease));
-    if (active.length && !input.force) {
+    const queued = pages.some(page => this.queue.depth(page.pageId) || this.heavyReads.depth(page.pageId));
+    const foreign = active.some(lease => lease.agentId !== metadata.context.agentId || lease.taskId !== metadata.context.taskId);
+    if (queued || foreign || (active.length && !input.force)) {
       throw new GatewayError('CONTEXT_HAS_ACTIVE_LEASES', 'Context contains actively leased pages', {
         browserContextId,
         pageIds: active.map((lease) => lease.pageId)
@@ -239,6 +316,11 @@ export class BrowserGateway {
     options: { timeoutMs: number; maxBytes: number },
     metadata: MutationMetadata
   ): Promise<RenderedFetchResult> {
+    return this.heavyReads.enqueue('fetch:' + metadata.context.agentId, () => this.captureRenderedPage(url, options, metadata));
+  }
+
+  private async captureRenderedPage(url: string, options: {timeoutMs: number; maxBytes: number},
+    metadata: MutationMetadata): Promise<RenderedFetchResult> {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -397,6 +479,8 @@ export class BrowserGateway {
     // Closing never interacts with page content, so it is allowed even on protected (login) tabs.
     return this.mutate(pageId, 'close_tab', metadata, {}, async () => {
       await this.driver.closeTab(pageId);
+      this.forgetPageOwner(pageId);
+      this.forgetObservations(pageId);
       return { pageId, closed: true as const };
     }, { leavingProtectedAllowed: true });
   }
@@ -453,9 +537,23 @@ export class BrowserGateway {
     );
   }
 
+  async fillForm(pageId: string, elements: Array<{ selector: string; value: string }>, metadata: MutationMetadata) {
+    const generation = this.driver.status().browserSessionId;
+    return this.mutate(pageId, 'fill_form', metadata, { fieldCount: elements.length, formHash: hash(elements) }, async () => {
+      const results = [];
+      for (const { selector, value } of elements) {
+        const tab = await this.requireTab(pageId);
+        if (generation !== this.driver.status().browserSessionId) throw new GatewayError('BROWSER_DISCONNECTED', 'Browser changed during form fill');
+        this.policy.assertMutationAllowed(tab.url, metadata.context.agentId);
+        results.push(await this.driver.fill(pageId, { selector }, value));
+      }
+      return { pageId, count: results.length, results };
+    });
+  }
+
   async waitFor(pageId: string, options: WaitForOptions): ReturnType<BrowserDriver['waitFor']> {
     await this.requireTab(pageId);
-    return this.driver.waitFor(pageId, options);
+    return this.heavyReads.enqueue(pageId, () => this.driver.waitFor(pageId, options));
   }
 
   async pressKey(pageId: string, key: string, metadata: MutationMetadata): ReturnType<BrowserDriver['pressKey']> {
@@ -490,14 +588,14 @@ export class BrowserGateway {
       pageId,
       'handle_dialog',
       metadata,
-      { accept, ...(promptText === undefined ? {} : { promptTextLength: promptText.length }) },
+      { accept, ...(promptText === undefined ? {} : { promptTextLength: promptText.length, promptHash: hash(promptText) }) },
       () => this.driver.handleDialog(pageId, accept, promptText)
     );
   }
 
   async snapshot(pageId: string, maxNodes: number): ReturnType<BrowserDriver['snapshot']> {
     await this.requireTab(pageId);
-    return this.driver.snapshot(pageId, maxNodes);
+    return this.heavyReads.enqueue(pageId, () => this.driver.snapshot(pageId, maxNodes));
   }
 
   async screenshot(
@@ -505,7 +603,7 @@ export class BrowserGateway {
     options: ScreenshotOptions
   ): ReturnType<BrowserDriver['screenshot']> {
     await this.requireTab(pageId);
-    return this.driver.screenshot(pageId, options);
+    return this.heavyReads.enqueue(pageId, () => this.driver.screenshot(pageId, options));
   }
 
   /** Classify a page's environment tier (local/test/remote/prod) for write-safety gating. */
@@ -531,7 +629,7 @@ export class BrowserGateway {
 
     if (!options.write) {
       // Read-only evaluate: no lease, no environment gate. Output redacted.
-      const value = await this.driver.evaluate(pageId, expression, options.frameUrl);
+      const value = await this.heavyReads.enqueue(pageId, () => this.driver.evaluate(pageId, expression, options.frameUrl));
       return { pageId, value: redact(value), environment };
     }
 
@@ -549,7 +647,7 @@ export class BrowserGateway {
       pageId,
       'evaluate_write',
       metadata,
-      { tier: environment.tier, host: environment.host, expressionHash: hash(expression) },
+      { tier: environment.tier, host: environment.host, expressionHash: hash([expression, options.frameUrl]) },
       () => this.driver.evaluate(pageId, expression, options.frameUrl)
     );
     return { pageId, value: redact(value), environment };
@@ -562,7 +660,7 @@ export class BrowserGateway {
   ): Promise<{ pageId: string; local: Record<string, string>; session: Record<string, string>; cookies: string; environment: EnvironmentDecision }> {
     const tab = await this.requireTab(pageId);
     const environment = this.environment.classify(tab.url);
-    const raw = await this.driver.readStorage(pageId);
+    const raw = await this.heavyReads.enqueue(pageId, () => this.driver.readStorage(pageId));
     const safe = redact({
       local: raw.local,
       session: raw.session,
@@ -597,7 +695,7 @@ export class BrowserGateway {
       });
     }
     try {
-      const result = await this.driver.getResponseBody(pageId, requestId);
+      const result = await this.heavyReads.enqueue(pageId, () => this.driver.getResponseBody(pageId, requestId));
       const bytes = result.base64Encoded
         ? Buffer.from(result.body, 'base64')
         : Buffer.from(result.body, 'utf8');
@@ -622,7 +720,7 @@ export class BrowserGateway {
 
   async claimTab(pageId: string, context: AgentContext, ttlMs?: number): Promise<PublicRuntimeLease> {
     // A lease alone does not touch page content; content actions on protected tabs stay blocked in mutate().
-    await this.requireTab(pageId);
+    this.assertPageOwner(await this.requireTab(pageId), context.agentId);
     try {
       const lease = this.leases.claim(pageId, context, ttlMs);
       await this.writeAudit('claim_tab', 'success', context, pageId, {
@@ -672,6 +770,10 @@ export class BrowserGateway {
    * Returns the pageIds that were unlocked.
    */
   async forceReleaseTab(pageId: string, context: AgentContext): Promise<{ released: string[] }> {
+    const existing = this.leases.get(pageId);
+    if (existing && (existing.agentId !== context.agentId || existing.taskId !== context.taskId)) {
+      throw new GatewayError('LEASE_CONFLICT', 'Another task owns this lease');
+    }
     const lease = this.leases.forceRelease(pageId);
     await this.writeAudit('force_release_tab', 'success', context, pageId, {
       hadLease: Boolean(lease),
@@ -682,11 +784,25 @@ export class BrowserGateway {
 
   /** Force-release every lease -- a "unlock everything" control for a wedged gateway. */
   async forceReleaseAll(context: AgentContext): Promise<{ released: string[] }> {
-    const all = this.leases.forceReleaseAll();
+    const all = this.leases.list().filter(l => l.agentId === context.agentId && l.taskId === context.taskId);
+    for (const lease of all) this.leases.releaseIfOwned(lease.pageId, lease.leaseId);
     await this.writeAudit('force_release_all', 'success', context, undefined, {
       count: all.length
     });
     return { released: all.map((l) => l.pageId) };
+  }
+
+  operationReceipt(agentId: string, taskId: string, key: string) {
+    return this.idempotency.receipt(JSON.stringify([agentId, taskId]), key);
+  }
+
+  private forgetPageOwner(pageId: string): void {
+    if (this.ownedPages.delete(pageId)) this.idempotency.forgetPage(pageId);
+  }
+
+  private assertPageOwner(tab: DriverTab, agentId: string): void {
+    const owner = this.ownedPages.get(tab.pageId) ?? this.contexts.get(tab.browserContextId)?.owner;
+    if (owner && owner !== agentId) throw new GatewayError('LEASE_CONFLICT', 'Page belongs to another agent');
   }
 
   async runAtomic(input: RunAtomicInput): Promise<Record<string, unknown>> {
@@ -698,18 +814,22 @@ export class BrowserGateway {
       action: input.action,
       verify: input.verify
     });
+    const generation = this.driver.status().browserSessionId;
     return this.idempotency.run(
-      `${input.context.agentId}:${input.context.taskId}`,
+      JSON.stringify([input.context.agentId, input.context.taskId]),
       input.idempotencyKey,
       fingerprint,
-      () =>
+      accepted =>
         this.queue.enqueue(input.pageId, async () => {
-          await this.requireTab(input.pageId);
+          const tab = await this.requireTab(input.pageId);
+          if (generation !== this.driver.status().browserSessionId) throw new GatewayError('BROWSER_DISCONNECTED', 'Browser generation changed');
+          this.assertPageOwner(tab, input.context.agentId);
           this.policy.assertMutationAllowed(input.action.url, input.context.agentId);
           const existing = this.leases.assertCanMutate(input.pageId, input.context);
           const lease = existing ?? this.leases.claim(input.pageId, input.context, input.leaseTtlMs);
           const ephemeral = existing === undefined;
           try {
+            accepted();
             const actionResult = await this.driver.navigate(input.pageId, input.action.url, {
               waitUntil: input.action.waitUntil,
               timeoutMs: input.action.timeoutMs
@@ -733,6 +853,7 @@ export class BrowserGateway {
             };
             await this.writeAudit('run_atomic', 'success', input.context, input.pageId, {
               action: input.action.type,
+              asserted: Boolean(input.verify?.urlContains || input.verify?.titleContains),
               verification
             });
             return result;
@@ -744,7 +865,7 @@ export class BrowserGateway {
           } finally {
             if (ephemeral) this.leases.releaseIfOwned(input.pageId, lease.leaseId);
           }
-        })
+        }, input.accountScope ? 'account:' + input.accountScope : undefined, input.context.agentId), Boolean(input.verify?.urlContains || input.verify?.titleContains)
     );
   }
 
@@ -756,14 +877,18 @@ export class BrowserGateway {
     operation: () => Promise<T>,
     options: { leavingProtectedAllowed?: boolean } = {}
   ): Promise<T> {
-    const run = () =>
+    const generation = this.driver.status().browserSessionId;
+    const run = (accepted: () => void) =>
       this.queue.enqueue(pageId, async () => {
         const tab = await this.requireTab(pageId);
+        if (generation !== this.driver.status().browserSessionId) throw new GatewayError('BROWSER_DISCONNECTED', 'Browser generation changed before dispatch');
+        this.assertPageOwner(tab, metadata.context.agentId);
         if (!options.leavingProtectedAllowed) this.policy.assertMutationAllowed(tab.url, metadata.context.agentId);
         const existing = this.leases.assertCanMutate(pageId, metadata.context, metadata.leaseId);
         const lease = existing ?? this.leases.claim(pageId, metadata.context);
         const ephemeral = existing === undefined;
         try {
+          accepted();
           const result = await operation();
           await this.writeAudit(action, 'success', metadata.context, pageId, input);
           return result;
@@ -773,18 +898,27 @@ export class BrowserGateway {
         } finally {
           if (ephemeral) this.leases.releaseIfOwned(pageId, lease.leaseId);
         }
-      });
+      }, metadata.accountScope ? 'account:' + metadata.accountScope : undefined, metadata.context.agentId);
     return this.idempotent(metadata, { pageId, action, ...input }, run);
   }
 
   private idempotent<T>(
     metadata: MutationMetadata,
     input: Record<string, unknown>,
-    operation: () => Promise<T>
+    operation: (accepted: () => void) => Promise<T>
   ): Promise<T> {
-    if (!metadata.idempotencyKey) return operation();
+    if (!metadata.idempotencyKey) {
+      let dispatched = false;
+      return operation(() => { dispatched = true; }).catch(error => {
+        const code = asGatewayError(error).code;
+        if (dispatched && (code === 'BROWSER_DISCONNECTED' || code === 'INTERNAL_ERROR' || code === 'WAIT_TIMEOUT')) {
+          throw new GatewayError('OUTCOME_UNKNOWN', 'Operation was dispatched; inspect the page before taking further action');
+        }
+        throw error;
+      });
+    }
     return this.idempotency.run(
-      `${metadata.context.agentId}:${metadata.context.taskId}`,
+      JSON.stringify([metadata.context.agentId, metadata.context.taskId]),
       metadata.idempotencyKey,
       hash(input),
       operation
@@ -812,13 +946,16 @@ export class BrowserGateway {
 
   private async cleanupExpiredContexts(): Promise<void> {
     const now = Date.now();
-    for (const context of [...this.contexts.values()]) {
-      if (Date.parse(context.expiresAt) > now) continue;
-      const pages = (await this.driver.listTabs().catch(() => []))
-        .filter((tab) => tab.browserContextId === context.browserContextId);
-      for (const lease of this.leases.list().filter((entry) => pages.some((page) => page.pageId === entry.pageId))) {
-        this.leases.releaseIfOwned(lease.pageId, lease.leaseId);
-      }
+    if (!this.driver.status().connected || !this.contexts.size) return;
+    const expired = [...this.contexts.values()].filter(context => Date.parse(context.expiresAt) <= now);
+    if (!expired.length) return;
+    const generation = this.driver.status().browserSessionId;
+    const tabs = await this.driver.listTabs().catch(() => undefined);
+    if (!tabs || generation !== this.driver.status().browserSessionId) return;
+    for (const context of expired) {
+      if (this.contexts.get(context.browserContextId) !== context || generation !== this.driver.status().browserSessionId) continue;
+      const pages = tabs.filter(tab => tab.browserContextId === context.browserContextId);
+      if (pages.some(page => this.leases.get(page.pageId) || this.queue.depth(page.pageId) || this.heavyReads.depth(page.pageId))) continue;
       try {
         await this.driver.disposeBrowserContext(context.browserContextId);
         this.contexts.delete(context.browserContextId);
@@ -845,7 +982,20 @@ export class BrowserGateway {
 
   private observe(event: BrowserEvent): void {
     const pageId = event.pageId ?? '__browser__';
-    const clean = redact(event);
+    if (event.method === 'Browser.disconnected') {
+      this.lastVerified = undefined;
+      for (const id of this.observed) this.forgetObservations(id);
+    }
+    if (event.method === 'Target.targetDestroyed') {
+      this.forgetPageOwner(pageId);
+      this.forgetObservations(pageId);
+      return;
+    }
+    this.observed.delete(pageId);
+    this.observed.add(pageId);
+    if (this.observed.size > 128) this.forgetObservations(this.observed.values().next().value!);
+    const clean = Buffer.byteLength(JSON.stringify(event)) > 8192
+      ? { ...event, data: { truncated: true } } : redact(event);
     const buffers =
       event.kind === 'console'
         ? this.consoleEvents
@@ -854,23 +1004,32 @@ export class BrowserGateway {
           : this.lifecycleEvents;
     let buffer = buffers.get(pageId);
     if (!buffer) {
-      buffer = new RingBuffer<BrowserEvent>(this.config.eventBufferSize);
+      buffer = new RingBuffer<BrowserEvent>(this.config.eventBufferSize, 65536, e => Buffer.byteLength(JSON.stringify(e)));
       buffers.set(pageId, buffer);
     }
     buffer.push(clean);
     if (event.method === 'Network.requestWillBeSent') {
-      const requestId = event.data['requestId'];
-      if (typeof requestId === 'string' && event.pageId) {
+      const requestId = clean.data['requestId'];
+      if (typeof requestId === 'string' && requestId.length <= 256 && event.pageId) {
         this.requestOwners.set(requestKey(event.pageId, requestId), event.pageId);
         let order = this.requestOrder.get(event.pageId);
         if (!order) {
-          order = new RingBuffer<string>(this.config.eventBufferSize);
+          order = new RingBuffer<string>(Math.min(this.config.eventBufferSize, 512));
           this.requestOrder.set(event.pageId, order);
         }
         const evicted = order.push(requestId);
         if (evicted) this.requestOwners.delete(requestKey(event.pageId, evicted));
       }
     }
+  }
+
+  private forgetObservations(pageId: string): void {
+    this.observed.delete(pageId);
+    this.consoleEvents.delete(pageId);
+    this.networkEvents.delete(pageId);
+    this.lifecycleEvents.delete(pageId);
+    for (const id of this.requestOrder.get(pageId)?.values() ?? []) this.requestOwners.delete(requestKey(pageId, id));
+    this.requestOrder.delete(pageId);
   }
 
   private writeAudit(
@@ -880,6 +1039,9 @@ export class BrowserGateway {
     pageId?: string,
     details?: Record<string, unknown>
   ): Promise<void> {
+    if (outcome === 'success' && ['run_atomic', 'fetch_rendered_page'].includes(action)) {
+      if (action !== 'run_atomic' || details?.['asserted'] === true) this.lastVerified = { action, at: new Date().toISOString(), pageId, browserSessionId: this.driver.status().browserSessionId };
+    }
     return this.audit.write({
       action,
       outcome,
@@ -901,6 +1063,7 @@ export class BrowserGateway {
     details?: Record<string, unknown>
   ): Promise<void> {
     const normalized = asGatewayError(error);
+    this.lastFailure = { action, code: normalized.code, at: new Date().toISOString() };
     return this.audit.write({
       action,
       outcome: 'error',

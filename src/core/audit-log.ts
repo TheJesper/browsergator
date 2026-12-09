@@ -1,6 +1,4 @@
-import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-
+import { RotatingFile } from './rotating-file.js';
 import { redact } from './redaction.js';
 
 export interface AuditEvent {
@@ -21,19 +19,14 @@ export interface AuditSink {
 }
 
 export class JsonlAuditLog implements AuditSink {
-  private tail: Promise<void> = Promise.resolve();
+  private readonly file: RotatingFile;
 
-  constructor(private readonly filePath: string) {}
-
-  async initialize(): Promise<void> {
-    await mkdir(dirname(this.filePath), { recursive: true });
+  constructor(filePath: string, maxBytes?: number) {
+    this.file = new RotatingFile(filePath, maxBytes);
   }
-
+  initialize(): Promise<void> { return this.file.initialize(); }
   write(event: AuditEvent): Promise<void> {
-    const line = `${JSON.stringify(redact({ timestamp: new Date().toISOString(), ...event }))}\n`;
-    const write = this.tail.then(() => appendFile(this.filePath, line, 'utf8'));
-    this.tail = write.catch(() => undefined);
-    return write;
+    return this.file.append(JSON.stringify(redact({ timestamp: new Date().toISOString(), ...event })) + '\n');
   }
 }
 

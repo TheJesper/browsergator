@@ -1,3 +1,4 @@
+import { VERSION } from '../version.js';
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 
@@ -14,17 +15,23 @@ import { createMcpServer, type GatewayControl, type SessionReference } from '../
 interface SessionEntry {
   transport: StreamableHTTPServerTransport;
   reference: SessionReference;
+  lastUsed: number;
+  active: number;
 }
 
 export class GatewayHttpServer {
   readonly app: Express;
   private readonly sessions = new Map<string, SessionEntry>();
   private server?: Server;
+  private initializing = 0;
+  private lastMcpRequestAt?: string;
+  private sweep?: NodeJS.Timeout;
 
   constructor(
     private readonly gateway: BrowserGateway,
     private readonly config: GatewayConfig,
-    private readonly control?: GatewayControl
+    private readonly control?: GatewayControl,
+    private readonly sessionLimits = { maximum: 128, idleMs: 30 * 60_000 }
   ) {
     this.app = createMcpExpressApp({ host: config.host });
     this.configureRoutes();
@@ -39,10 +46,20 @@ export class GatewayHttpServer {
     });
     const address = this.server.address();
     if (!address || typeof address === 'string') throw new Error('HTTP server has no TCP address');
+    this.sweep = setInterval(() => {
+      for (const [id, entry] of this.sessions) {
+        if (entry.active === 0 && Date.now() - entry.lastUsed >= this.sessionLimits.idleMs) {
+          this.sessions.delete(id);
+          void entry.transport.close().catch(() => undefined);
+        }
+      }
+    }, Math.min(60_000, this.sessionLimits.idleMs));
+    this.sweep.unref();
     return { host: this.config.host, port: address.port };
   }
 
   async close(): Promise<void> {
+    clearInterval(this.sweep);
     for (const [clientSessionId, entry] of this.sessions) {
       await entry.transport.close().catch(() => undefined);
       await this.gateway.releaseClientSession(clientSessionId);
@@ -57,14 +74,14 @@ export class GatewayHttpServer {
   private configureRoutes(): void {
     this.app.use(originValidation);
     this.app.get('/healthz', (_req, res) => {
-      res.json({ status: 'ok', service: 'browser-gateway', version: '0.2.0' });
+      res.json({ status: 'ok', service: 'browser-gateway', version: VERSION });
     });
     this.app.get('/readyz', (_req, res) => {
       const connected = this.gateway.driver.status().connected;
       res.status(connected ? 200 : 503).json({ status: connected ? 'ready' : 'not_ready' });
     });
     this.app.get('/status', this.authenticate, (_req, res) => {
-      res.json(this.gateway.status());
+      res.json({ ...this.gateway.status(), sessions: this.sessions.size, lastMcpRequestAt: this.lastMcpRequestAt ?? null });
     });
     this.app.post('/mcp', this.authenticate, (req, res) => void this.handlePost(req, res));
     this.app.get('/mcp', this.authenticate, (req, res) => void this.handleExisting(req, res));
@@ -93,6 +110,17 @@ export class GatewayHttpServer {
       if (sessionId) {
         const existing = this.sessions.get(sessionId);
         if (existing) {
+          existing.active++;
+          const done = () => {
+            existing.active--;
+            existing.lastUsed = Date.now();
+            res.off('finish', done);
+            res.off('close', done);
+          };
+          res.once('finish', done);
+          res.once('close', done);
+          existing.lastUsed = Date.now();
+          this.lastMcpRequestAt = new Date().toISOString();
           await existing.transport.handleRequest(req, res, req.body);
           return;
         }
@@ -104,7 +132,7 @@ export class GatewayHttpServer {
         //  - Otherwise, tell the client the session is gone with the protocol's own signal so it
         //    re-initializes, rather than a bare 404 that just looks broken.
         if (!isInitializeRequest(req.body)) {
-          log('info', 'Unknown MCP session id -- asking client to re-initialize', { sessionId });
+          log('debug', 'Unknown MCP session; client must re-initialize');
           res
             .status(404)
             .setHeader('mcp-session-id', '')
@@ -118,28 +146,35 @@ export class GatewayHttpServer {
         return;
       }
 
-      const reference: SessionReference = { clientSessionId: 'initializing' };
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (id) => {
-          reference.clientSessionId = id;
-          this.sessions.set(id, { transport, reference });
-        }
-      });
-      transport.onclose = () => {
-        const id = transport.sessionId;
-        if (!id) return;
-        this.sessions.delete(id);
-        void this.gateway.releaseClientSession(id).catch((error) =>
-          log('error', 'Failed to release leases for closed MCP client session', {
-            clientSessionId: id,
-            error
-          })
-        );
-      };
-      const server = createMcpServer(this.gateway, reference, this.control);
-      await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+      if (this.sessions.size + this.initializing >= this.sessionLimits.maximum) {
+        res.status(503).setHeader('Retry-After', '5').json(jsonRpcError(-32000, 'MCP session limit reached'));
+        return;
+      }
+      this.initializing++;
+      try {
+        const reference: SessionReference = { clientSessionId: 'initializing' };
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (id) => {
+            reference.clientSessionId = id;
+            this.sessions.set(id, { transport, reference, lastUsed: Date.now(), active: 0 });
+          }
+        });
+        transport.onclose = () => {
+          const id = transport.sessionId;
+          if (!id) return;
+          this.sessions.delete(id);
+          void this.gateway.releaseClientSession(id).catch((error) =>
+            log('error', 'Failed to release leases for closed MCP client session', {
+              clientSessionId: id,
+              error
+            })
+          );
+        };
+        const server = createMcpServer(this.gateway, reference, this.control);
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+      } finally { this.initializing--; }
     } catch (error) {
       this.handleHttpError(res, error);
     }
@@ -153,6 +188,7 @@ export class GatewayHttpServer {
         res.status(sessionId ? 404 : 400).send('Invalid or missing session ID');
         return;
       }
+      entry.lastUsed = Date.now();
       await entry.transport.handleRequest(req, res);
     } catch (error) {
       this.handleHttpError(res, error);

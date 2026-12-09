@@ -1,8 +1,8 @@
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { loadConfig, resolveSiteAuth } from './config.js';
 import { GatewayError } from './errors.js';
+import { IdempotencyStore } from './core/idempotency-store.js';
 import { JsonlAuditLog } from './core/audit-log.js';
 import { loadDotenv } from './core/dotenv.js';
 import { log } from './core/logger.js';
@@ -15,7 +15,7 @@ async function main(): Promise<void> {
   // Load .env (if present) before reading config. Existing env vars always win.
   loadDotenv();
   const config = loadConfig();
-  const lock = new SingletonLock(fileURLToPath(new URL('../.data/gateway.lock', import.meta.url)));
+  const lock = new SingletonLock(join(config.dataDir, 'gateway.lock'));
   await lock.acquire();
 
   const audit = new JsonlAuditLog(join(config.dataDir, 'audit.jsonl'));
@@ -29,7 +29,8 @@ async function main(): Promise<void> {
     headless: config.chromeHeadless
   }, 10_000, siteAuth);
   if (siteAuth.length) log('info', 'Site auth enabled', { origins: siteAuth.map((rule) => rule.origin) });
-  const gateway = new BrowserGateway(config, driver, audit);
+  const gateway = new BrowserGateway(config, driver, audit,
+    new IdempotencyStore(undefined, undefined, Date.now, join(config.dataDir, 'receipts.sqlite')));
   let shuttingDown = false;
   let restartRequested = false;
 
@@ -74,8 +75,8 @@ async function main(): Promise<void> {
     void shutdown('unhandledRejection').finally(() => process.exit(1));
   });
 
-  await gateway.start();
   const address = await http.listen();
+  await gateway.start();
   log('info', 'Browser Gateway listening', {
     endpoint: `http://${address.host}:${address.port}/mcp`,
     browserConnected: driver.status().connected

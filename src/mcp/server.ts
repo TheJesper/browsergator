@@ -1,3 +1,4 @@
+import { VERSION } from '../version.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -23,6 +24,7 @@ const identityShape = {
 
 const mutationShape = {
   ...identityShape,
+  accountScope: z.string().min(1).max(128).optional().describe('Stable common account label for mutations affecting account or cookie state'),
   leaseId: z.string().uuid().optional(),
   idempotencyKey: z.string().min(1).max(256).optional()
 };
@@ -44,12 +46,25 @@ export function createMcpServer(
   control?: GatewayControl
 ): McpServer {
   const server = new McpServer(
-    { name: 'browser-gateway', version: '0.2.0' },
+    { name: 'browser-gateway', version: VERSION },
     {
       instructions:
-        'Use an explicit pageId for every operation on an existing page. fetch_rendered_page creates and closes its own temporary page from a URL. For every coordinated or audited operation, pass agentId, taskId, and leaseOwnerId; these identify the logical caller independently of the MCP client session. A single MCP client may contain multiple subagents. Never infer a current tab. Prefer run_atomic for short mutations and release explicit leases promptly.'
+        'Use an explicit pageId for every operation on an existing page. fetch_rendered_page creates and closes its own temporary page from a URL. For every coordinated or audited operation, pass agentId, taskId, and leaseOwnerId; these identify the logical caller independently of the MCP client session. A single MCP client may contain multiple subagents. Never infer a current tab. Prefer run_atomic for short mutations and release explicit leases promptly. Rebind pages with list_tabs and verify_page after a generation change. For account or cookie changes across tabs, pass the same nonsecret accountScope on every related mutation. Supply an idempotencyKey and consult get_operation_receipt after a lost response.'
     }
   );
+
+  server.registerTool('verify_page', {
+    description: 'Read-only content check in a specific current-generation page. Supply a visible success marker and optionally a login marker.',
+    inputSchema: { pageId: z.string().min(1), browserSessionId: z.string().min(1), browserContextId: z.string().min(1).max(256).optional(), expectedUrl: z.httpUrl(),
+      selector: z.string().min(1).max(2000), loginSelector: z.string().min(1).max(2000).optional() },
+    annotations: { readOnlyHint: true }
+  }, async args => toolResult(() => gateway.verifyPage(args.pageId, args.browserSessionId, args.expectedUrl, args.selector, args.loginSelector, args.browserContextId)));
+
+  server.registerTool('get_operation_receipt', {
+    description: 'Read the dispatch state for this logical task and idempotency key (24-hour recovery window).',
+    inputSchema: { ...identityShape, idempotencyKey: z.string().min(1).max(256) },
+    annotations: { readOnlyHint: true }
+  }, async args => toolResult(async () => ({ receipt: gateway.operationReceipt(args.agentId, args.taskId, args.idempotencyKey) })));
 
   server.registerTool(
     'list_tabs',
@@ -327,12 +342,7 @@ export function createMcpServer(
       },
       annotations: { destructiveHint: true, idempotentHint: true }
     },
-    async (args) => toolResult(async () => {
-      const metadata = mutationMetadata(args, session.clientSessionId);
-      const results = [];
-      for (const element of args.elements) results.push(await gateway.fill(args.pageId, { selector: element.selector }, element.value, { ...metadata, idempotencyKey: undefined }));
-      return { pageId: args.pageId, count: results.length, results };
-    })
+    async args => toolResult(() => gateway.fillForm(args.pageId, args.elements, mutationMetadata(args, session.clientSessionId)))
   );
 
   server.registerTool(
@@ -419,11 +429,7 @@ export function createMcpServer(
           args.pageId,
           args.expression,
           { write: args.write, confirm: args.confirm, ...(args.frameUrl ? { frameUrl: args.frameUrl } : {}) },
-          {
-            context: agentContext(args, session.clientSessionId),
-            ...(args.leaseId ? { leaseId: args.leaseId } : {}),
-            ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {})
-          }
+          mutationMetadata(args, session.clientSessionId)
         )
       )
   );
@@ -531,7 +537,7 @@ export function createMcpServer(
     'force_release_tab',
     {
       description:
-        'Force-unlock one page when it is stuck "leased by another task" and you cannot release it normally (lost leaseId after a crash or reconnect). Bypasses ownership. Use when claim_tab keeps returning LEASE_CONFLICT.',
+        'Force-unlock one page when it is stuck "leased by another task" and you cannot release it normally (lost leaseId after a crash or reconnect). Only releases this agent and task\'s lease.',
       inputSchema: { pageId: z.string().min(1), ...identityShape },
       annotations: { destructiveHint: true, idempotentHint: true }
     },
@@ -545,7 +551,7 @@ export function createMcpServer(
     'force_release_all',
     {
       description:
-        'Force-unlock EVERY leased page. The "unlock everything" escape hatch for a wedged gateway where multiple tabs are stuck locked. Bypasses ownership on all leases.',
+        'Release leases owned by this logical agent and task.',
       inputSchema: { ...identityShape },
       annotations: { destructiveHint: true, idempotentHint: true }
     },
@@ -560,6 +566,7 @@ export function createMcpServer(
       inputSchema: {
         pageId: z.string().min(1),
         idempotencyKey: z.string().min(1).max(256),
+        accountScope: mutationShape.accountScope,
         leaseTtlMs: z.number().int().min(100).max(gateway.config.maxLeaseTtlMs).optional(),
         action: z.object({
           type: z.literal('navigate'),
@@ -584,6 +591,7 @@ export function createMcpServer(
           context: agentContext(args, session.clientSessionId),
           idempotencyKey: args.idempotencyKey,
           ...(args.leaseTtlMs === undefined ? {} : { leaseTtlMs: args.leaseTtlMs }),
+          accountScope: args.accountScope,
           action: args.action,
           ...(args.verify === undefined ? {} : { verify: args.verify })
         })
@@ -614,11 +622,13 @@ function mutationMetadata(
     correlationId?: string;
     leaseId?: string;
     idempotencyKey?: string;
+    accountScope?: string;
   },
   clientSessionId: string
 ): MutationMetadata {
   return {
     context: agentContext(value, clientSessionId),
+    ...(value.accountScope ? { accountScope: value.accountScope } : {}),
     ...(value.leaseId ? { leaseId: value.leaseId } : {}),
     ...(value.idempotencyKey ? { idempotencyKey: value.idempotencyKey } : {})
   };

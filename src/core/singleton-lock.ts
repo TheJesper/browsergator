@@ -13,11 +13,23 @@ export class SingletonLock {
     } catch (error) {
       if (!isAlreadyExists(error)) throw error;
       const owner = await this.readOwner();
-      if (owner && processExists(owner.pid)) {
+      if (!owner) throw new Error('Gateway lock is being initialized or needs inspection', { cause: error });
+      if (processExists(owner.pid)) {
         throw new Error(`Browser Gateway is already running with PID ${owner.pid}`, { cause: error });
       }
-      await unlink(this.lockPath).catch(() => undefined);
-      this.handle = await open(this.lockPath, 'wx');
+      const recoveryPath = this.lockPath + '.recover';
+      const recovery = await open(recoveryPath, 'wx');
+      try {
+        const stale = await this.readOwner();
+        if (!stale || stale.pid !== owner.pid || processExists(stale.pid)) {
+          throw new Error('Gateway lock changed during recovery', { cause: error });
+        }
+        await unlink(this.lockPath);
+        this.handle = await open(this.lockPath, 'wx');
+      } finally {
+        await recovery.close();
+        await unlink(recoveryPath);
+      }
     }
     await this.handle.writeFile(
       JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
@@ -27,7 +39,8 @@ export class SingletonLock {
   }
 
   async release(): Promise<void> {
-    await this.handle?.close().catch(() => undefined);
+    if (!this.handle) return;
+    await this.handle.close().catch(() => undefined);
     this.handle = undefined;
     const owner = await this.readOwner();
     if (owner?.pid === process.pid) await unlink(this.lockPath).catch(() => undefined);
