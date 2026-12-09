@@ -36,6 +36,8 @@ const args = dev ? ['--import', 'tsx', entry] : [entry];
 let stopping = false;
 let child;
 let lastRestart = 0;
+let failures = 0;
+let retry;
 
 const logDir = process.env.BROWSER_GATEWAY_LOG_DIR;
 const files = [];
@@ -48,6 +50,8 @@ if (logDir) {
   }
 }
 const startChild = () => {
+  retry = undefined;
+  const startedAt = Date.now();
   child = spawn(nodeBin, args, {
     cwd: root,
     windowsHide: true,
@@ -72,18 +76,22 @@ const startChild = () => {
   });
   child.once('close', async (code, signal) => {
     await Promise.all(writes);
-    if (stopping) {
+    if (stopping || (!signal && (code === 0 || code === 78))) {
       process.exit(signal ? 1 : code ?? 0);
       return;
     }
-    if (!signal && code === 75) {
-      console.error('[run-gateway] Gateway requested restart; reconnecting to the same Chrome/CDP endpoint');
-      if (Date.now() - lastRestart < 30000) { process.exit(1); return; }
+    if (Date.now() - startedAt >= 60000) failures = 0;
+    const requested = !signal && code === 75;
+    if (requested && Date.now() - lastRestart >= 30000) {
       lastRestart = Date.now();
       startChild();
       return;
     }
-    process.exit(signal ? 1 : code ?? 0);
+    failures = Math.min(failures + 1, 6);
+    const base = failures >= 5 ? 60000 : 1000 * 2 ** (failures - 1);
+    const delay = Math.ceil(base * (0.75 + Math.random() / 4));
+    console.error(`[run-gateway] Gateway exited (${signal ?? code}); retry in ${delay}ms`);
+    retry = setTimeout(startChild, delay);
   });
 };
 
@@ -91,7 +99,8 @@ startChild();
 
 const forward = (signal) => {
   stopping = true;
-  if (!child.killed) child.kill(signal);
+  if (retry) clearTimeout(retry);
+  if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill(signal);
 };
 process.on('SIGINT', () => forward('SIGINT'));
 process.on('SIGTERM', () => forward('SIGTERM'));

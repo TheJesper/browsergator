@@ -56,6 +56,7 @@ export class MockBrowserDriver implements BrowserDriver {
   status(): BrowserConnectionStatus {
     return {
       connected: this.connected,
+      browserInstanceId: 'mock-browser-instance',
       ...(this.connected ? { browserSessionId: `mock-browser-session-${this.browserSessionCounter}` } : {}),
       reconnectAttempts: 0
     };
@@ -89,7 +90,7 @@ export class MockBrowserDriver implements BrowserDriver {
     this.browserContexts.delete(browserContextId);
   }
 
-  async openTab(url: string, options: OpenTabOptions = {}): Promise<DriverTab> {
+  async openTab(url: string, options: OpenTabOptions = {}, onCreated?: (pageId: string) => void): Promise<DriverTab> {
     this.assertConnected();
     const tab: DriverTab = {
       pageId: `page-${this.nextPage++}`,
@@ -101,6 +102,7 @@ export class MockBrowserDriver implements BrowserDriver {
       ...(options.newWindow ? { windowId: this.nextWindow++ } : {})
     };
     this.tabs.set(tab.pageId, tab);
+    onCreated?.(tab.pageId);
     return { ...tab };
   }
 

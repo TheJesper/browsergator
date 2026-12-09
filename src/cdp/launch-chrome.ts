@@ -10,7 +10,7 @@
 // driver can ensure its own Chrome on connect and after a crash (self-healing).
 
 import { createConnection } from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +37,7 @@ export interface ChromeLaunchOptions {
 const DEFAULT_HOST = '127.0.0.1';
 
 /** Single-flight guard: never spawn two Chromes when concurrent reconnects race. */
+let launchedChrome: ChildProcess | undefined;
 let earliestLaunch = 0;
 let launchInFlight: Promise<boolean> | undefined;
 
@@ -89,7 +90,7 @@ async function launchChrome(options: Required<Pick<ChromeLaunchOptions, 'port' |
     socket.once('error', (err: NodeJS.ErrnoException) => finish(err.code !== 'ECONNREFUSED'));
     socket.setTimeout(1500, () => finish(true));
   });
-  if (occupied) return false;
+  if (occupied || launchedChrome) return false;
   const chrome = resolveChrome(options.bin);
   if (!chrome) {
     log('error', 'Could not find Chrome/Chromium/Edge to auto-launch', {
@@ -109,6 +110,8 @@ async function launchChrome(options: Required<Pick<ChromeLaunchOptions, 'port' |
   if (Date.now() < earliestLaunch) return false;
   earliestLaunch = Date.now() + 60_000;
   const child = spawn(chrome, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  launchedChrome = child;
+  child.once('close', () => { if (launchedChrome === child) launchedChrome = undefined; });
   const launched = await new Promise<boolean>(resolve => {
     child.once('spawn', () => resolve(true));
     child.once('error', () => resolve(false));
@@ -133,8 +136,7 @@ export function chromeArguments(host: string, port: number, profileDir: string, 
     '--no-default-browser-check',
     '--disable-features=Translate,MediaRouter',
     '--hide-crash-restore-bubble',
-    ...(headless ? ['--headless=new'] : ['--start-minimized']),
-    'about:blank'
+    ...(headless ? ['--headless=new'] : ['--start-minimized'])
   ];
 }
 

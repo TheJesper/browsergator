@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import WebSocket, { type RawData } from 'ws';
 
@@ -63,6 +63,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   private ready = false;
   private waitingLogged = false;
   private browserSessionId?: string;
+  private browserInstanceId?: string;
   private connectedAt?: string;
   private lastDisconnectedAt?: string;
   private lastError?: string;
@@ -124,6 +125,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
   status(): BrowserConnectionStatus {
     return {
       connected: this.ready && this.isConnected(),
+      browserInstanceId: this.browserInstanceId,
       reconnectTotal: this.reconnectTotal,
       circuitOpen: this.reconnectAttempts >= 5,
       nextProbeAt: this.nextProbeAt,
@@ -174,7 +176,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     await this.send('Target.disposeBrowserContext', { browserContextId });
   }
 
-  async openTab(url: string, options: OpenTabOptions = {}): Promise<DriverTab> {
+  async openTab(url: string, options: OpenTabOptions = {}, onCreated?: (pageId: string) => void): Promise<DriverTab> {
     this.assertConnected();
     const browserContextId = options.browserContextId && options.browserContextId !== 'default'
       ? options.browserContextId
@@ -182,6 +184,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     // With site auth, open blank, attach (enables request interception), then load the URL,
     // so the very first request already carries the configured Authorization header.
     const deferLoad = this.siteAuth.length > 0 && siteAuthRuleFor(this.siteAuth, url, 'Document', undefined) !== undefined;
+    const generation = this.socket;
     const result = await this.send('Target.createTarget', {
       background: !options.newWindow,
       url: deferLoad ? 'about:blank' : url,
@@ -191,6 +194,20 @@ export class WebSocketCdpDriver implements BrowserDriver {
     const rawPageId = result['targetId'];
     if (!rawPageId) throw new GatewayError('INTERNAL_ERROR', 'CDP omitted targetId when creating page target');
     const pageId = String(rawPageId);
+    try {
+      onCreated?.(pageId);
+      return await this.initializeCreatedPage(pageId, url, browserContextId, options, deferLoad);
+    } catch (error) {
+      // Only the acknowledged createTarget response establishes ownership of this target.
+      if (this.socket === generation && this.isConnected()) {
+        await this.send('Target.closeTarget', { targetId: pageId }).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  private async initializeCreatedPage(pageId: string, url: string, browserContextId: string | undefined,
+    options: OpenTabOptions, deferLoad: boolean): Promise<DriverTab> {
     const fallbackTarget: CdpTargetInfo = {
       targetId: pageId,
       ...(browserContextId ? { browserContextId } : {}),
@@ -233,7 +250,8 @@ export class WebSocketCdpDriver implements BrowserDriver {
 
   async closeTab(pageId: string): Promise<void> {
     this.requireTab(pageId);
-    await this.send('Target.closeTarget', { targetId: pageId });
+    const result = await this.send('Target.closeTarget', { targetId: pageId });
+    if (result['success'] === false) throw new GatewayError('OUTCOME_UNKNOWN', 'Chrome did not acknowledge closing the page', { pageId });
   }
 
   async navigate(
@@ -686,6 +704,7 @@ export class WebSocketCdpDriver implements BrowserDriver {
     });
 
     this.ready = false;
+    this.browserInstanceId = createHash('sha256').update(metadata.webSocketDebuggerUrl).digest('hex');
     this.browserSessionId = randomUUID();
     this.connectedAt = new Date().toISOString();
     this.lastError = undefined;

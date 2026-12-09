@@ -196,6 +196,8 @@ Use this standard MCP server entry in the client's stdio configuration. `command
 }
 ```
 
+The adapter also accepts `BROWSER_GATEWAY_TOKEN_FILE` with an absolute path in the client registration. It reads the token again whenever it negotiates a session. The file should contain only the existing token, with a user-only Windows ACL or mode 0600/0400 on macOS. A client with unreliable native HTTP reconnect can also use this adapter. See [recovery and temporary tabs](HARDENING-2026-12.md#reconnecting-agents-and-temporary-tabs).
+
 If the client does not expand environment references inside `env`, inject the token through its secret/environment facility rather than committing it. Starting ten adapters is safe: they are stateless transport shims, while all leases, queues, events, browser sessions, contexts, and CDP state remain in the one HTTP gateway.
 
 ## Required logical identity on tool calls

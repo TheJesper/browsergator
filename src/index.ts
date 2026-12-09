@@ -85,5 +85,7 @@ async function main(): Promise<void> {
 
 main().catch((error) => {
   log('error', 'Browser Gateway failed to start', { error });
-  process.exitCode = 1;
+  const competing = (error as NodeJS.ErrnoException)?.code === 'EADDRINUSE' ||
+    (error instanceof Error && error.message.includes('already running with PID'));
+  process.exitCode = competing || (error instanceof GatewayError && error.code === 'INVALID_CONFIG') ? 78 : 1;
 });

@@ -69,6 +69,28 @@ describe('CDP browser context and window targeting', () => {
     expect(driver.send).toHaveBeenNthCalledWith(3, 'Browser.getWindowForTarget', { targetId: 'page-2' });
   });
 
+  it('closes only the acknowledged new target when its attachment fails', async () => {
+    const driver = new WebSocketCdpDriver('http://127.0.0.1:1') as unknown as {
+      assertConnected(): void;
+      isConnected(): boolean;
+      send: ReturnType<typeof vi.fn>;
+      ensureAttached: ReturnType<typeof vi.fn>;
+      openTab(url: string, options: OpenTabOptions, onCreated: (id: string) => void): Promise<DriverTab>;
+    };
+    driver.assertConnected = vi.fn();
+    driver.isConnected = () => true;
+    driver.ensureAttached = vi.fn().mockRejectedValue(Error('attachment failed'));
+    driver.send = vi.fn().mockResolvedValueOnce({ targetId: 'new-page' })
+      .mockResolvedValueOnce({ targetInfo: { targetId: 'new-page', type: 'page' } })
+      .mockResolvedValueOnce({ success: true });
+    const onCreated = vi.fn();
+    await expect(driver.openTab('about:blank', {}, onCreated)).rejects.toThrow('attachment failed');
+    expect(onCreated).toHaveBeenCalledWith('new-page');
+    expect(driver.send.mock.calls.filter(call => call[0] === 'Target.closeTarget'))
+      .toEqual([['Target.closeTarget', { targetId: 'new-page' }]]);
+    expect(driver.send).toHaveBeenCalledTimes(3);
+  });
+
   it('rejects disposal of the default context', async () => {
     const driver = new WebSocketCdpDriver('http://127.0.0.1:1') as unknown as {
       assertConnected: () => void;

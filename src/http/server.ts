@@ -110,16 +110,7 @@ export class GatewayHttpServer {
       if (sessionId) {
         const existing = this.sessions.get(sessionId);
         if (existing) {
-          existing.active++;
-          const done = () => {
-            existing.active--;
-            existing.lastUsed = Date.now();
-            res.off('finish', done);
-            res.off('close', done);
-          };
-          res.once('finish', done);
-          res.once('close', done);
-          existing.lastUsed = Date.now();
+          this.trackRequest(existing, res);
           this.lastMcpRequestAt = new Date().toISOString();
           await existing.transport.handleRequest(req, res, req.body);
           return;
@@ -180,6 +171,19 @@ export class GatewayHttpServer {
     }
   }
 
+  private trackRequest(entry: SessionEntry, res: Response): void {
+    entry.active++;
+    entry.lastUsed = Date.now();
+    const done = () => {
+      res.off('finish', done);
+      res.off('close', done);
+      entry.active--;
+      entry.lastUsed = Date.now();
+    };
+    res.once('finish', done);
+    res.once('close', done);
+  }
+
   private async handleExisting(req: Request, res: Response): Promise<void> {
     try {
       const sessionId = headerValue(req, 'mcp-session-id');
@@ -188,7 +192,8 @@ export class GatewayHttpServer {
         res.status(sessionId ? 404 : 400).send('Invalid or missing session ID');
         return;
       }
-      entry.lastUsed = Date.now();
+      req.socket.setKeepAlive(true, 30_000);
+      this.trackRequest(entry, res);
       await entry.transport.handleRequest(req, res);
     } catch (error) {
       this.handleHttpError(res, error);

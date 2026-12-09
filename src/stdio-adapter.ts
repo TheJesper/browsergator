@@ -1,3 +1,6 @@
+import { open } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { VERSION } from './version.js';
 import { pathToFileURL } from 'node:url';
 
@@ -13,11 +16,12 @@ const ADAPTER_INSTRUCTIONS =
 export interface StdioAdapterOptions {
   endpoint: URL;
   token: string;
+  tokenFile?: string;
 }
 
 export async function runStdioAdapter(options = optionsFromEnvironment()): Promise<void> {
   assertLoopbackHttp(options.endpoint);
-  if (!options.token) throw new Error('BROWSER_GATEWAY_TOKEN is required');
+  if (options.tokenFile && !isAbsolute(options.tokenFile)) throw new Error('BROWSER_GATEWAY_TOKEN_FILE must be absolute');
 
   // Reconnect only on demand. A lost reply can mean Chrome already performed the action.
   let current: Client | undefined;
@@ -34,44 +38,60 @@ export async function runStdioAdapter(options = optionsFromEnvironment()): Promi
     if (closing) throw new Error('Adapter is closing');
     if (current) return current;
     if (opening) return opening;
-    if (Date.now() < nextAttempt) throw new Error('Gateway reconnect cooldown; try again shortly');
     opening = (async () => {
-      const client = new Client({ name: 'browser-gateway-stdio-adapter', version: VERSION });
-      const transport = new StreamableHTTPClientTransport(options.endpoint, {
-        requestInit: { headers: { Authorization: `Bearer ${options.token}` } },
-        reconnectionOptions: { initialReconnectionDelay: 500, maxReconnectionDelay: 4000,
-          reconnectionDelayGrowFactor: 2, maxRetries: 2 }
-      });
-      try {
-        await client.connect(transport, { timeout: 8000 });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const delay = Math.max(0, nextAttempt - Date.now());
+        if (delay > 2000) throw new Error(`Gateway recovery probe available in ${Math.ceil(delay / 1000)} seconds`);
+        if (delay) await sleep(delay);
         if (closing) throw new Error('Adapter is closing');
-        current = client;
-        return client;
-      } catch {
-        backoff();
-        await client.close().catch(() => undefined);
-        throw new Error('Gateway handshake failed; check readiness and credentials');
+        const token = options.tokenFile ? await readTokenFile(options.tokenFile) : options.token;
+        if (!token || /[\r\n]/.test(token)) throw new Error('Configure BROWSER_GATEWAY_TOKEN or BROWSER_GATEWAY_TOKEN_FILE');
+        const client = new Client({ name: 'browser-gateway-stdio-adapter', version: VERSION });
+        const transport = new StreamableHTTPClientTransport(options.endpoint, {
+          requestInit: { redirect: 'error', headers: { Authorization: `Bearer ${token}` } },
+          reconnectionOptions: { initialReconnectionDelay: 500, maxReconnectionDelay: 4000,
+            reconnectionDelayGrowFactor: 2, maxRetries: 2 }
+        });
+        try {
+          await client.connect(transport, { timeout: 5000 });
+          if (closing) throw new Error('Adapter is closing');
+          current = client;
+          return client;
+        } catch (error) {
+          backoff();
+          await client.close().catch(() => undefined);
+          if (error instanceof StreamableHTTPError && (error.code === 401 || error.code === 403)) {
+            throw new Error('Gateway rejected credentials; refresh the configured token', { cause: error });
+          }
+          if (attempt === 2 || closing) throw new Error('Gateway handshake failed after bounded recovery', { cause: error });
+        }
       }
+      throw new Error('Gateway unavailable');
     })().finally(() => { opening = undefined; });
     return opening;
   }
 
-  async function forward<T>(call: (client: Client) => Promise<T>, mutationPossible: boolean) {
-    const client = await connect();
-    try {
-      const value = await call(client);
-      if (client === current) failures = 0;
-      return value;
-    } catch (error) {
-      if (client === current) {
-        current = undefined;
-        backoff();
-        await client.close().catch(() => undefined);
+  async function forward<T>(call: (client: Client) => Promise<T>, replaySafe: boolean): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      const client = await connect();
+      try {
+        const value = await call(client);
+        if (client === current) failures = 0;
+        return value;
+      } catch (error) {
+        const http = error instanceof StreamableHTTPError ? error.code : undefined;
+        if (http !== undefined && http >= 400 && http < 500 && http !== 404 && http !== 401) throw error;
+        if (client === current) {
+          current = undefined;
+          backoff();
+          await client.close().catch(() => undefined);
+        }
+        if (http === 401 && !options.tokenFile) throw new Error('Gateway rejected credentials; refresh the configured token', { cause: error });
+        if (replaySafe && attempt === 0) continue;
+        throw new Error(http === 404 ? 'Gateway session expired; reconnect on the next request'
+          : replaySafe ? 'Gateway read failed after recovery'
+          : 'Outcome unknown; inspect the operation receipt before retrying', { cause: error });
       }
-      const expired = error instanceof StreamableHTTPError && error.code === 404;
-      throw new Error(expired ? 'Gateway session expired; next request negotiates a fresh session'
-        : mutationPossible ? 'Outcome unknown; inspect the operation receipt before retrying'
-        : 'Gateway unavailable; next request negotiates a fresh session', { cause: error });
     }
   }
 
@@ -79,8 +99,10 @@ export async function runStdioAdapter(options = optionsFromEnvironment()): Promi
     { name: 'browser-gateway-stdio-adapter', version: VERSION },
     { capabilities: { tools: {} }, instructions: ADAPTER_INSTRUCTIONS }
   );
-  server.setRequestHandler(ListToolsRequestSchema, request => forward(client => client.listTools(request.params), false));
-  server.setRequestHandler(CallToolRequestSchema, request => forward(client => client.callTool(request.params), true));
+  server.setRequestHandler(ListToolsRequestSchema, request => forward(client => client.listTools(request.params), true));
+  const replaySafeTools = new Set(['list_tabs', 'get_operation_receipt', 'verify_page']);
+  server.setRequestHandler(CallToolRequestSchema, request =>
+    forward(client => client.callTool(request.params), replaySafeTools.has(request.params.name)));
 
   const closeUpstreamOnce = async () => {
     if (closing) return;
@@ -112,8 +134,21 @@ export async function runStdioAdapter(options = optionsFromEnvironment()): Promi
 function optionsFromEnvironment(): StdioAdapterOptions {
   return {
     endpoint: new URL(process.env['BROWSER_GATEWAY_URL'] ?? 'http://127.0.0.1:8788/mcp'),
-    token: process.env['BROWSER_GATEWAY_TOKEN'] ?? ''
+    token: process.env['BROWSER_GATEWAY_TOKEN'] ?? '',
+    tokenFile: process.env['BROWSER_GATEWAY_TOKEN_FILE']
   };
+}
+
+async function readTokenFile(path: string): Promise<string> {
+  const file = await open(path, 'r');
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 4096) throw new Error('Expected a small token file');
+    if (process.platform !== 'win32' && ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())) {
+      throw new Error('Token file must belong to this user with mode 0600 or 0400');
+    }
+    return (await file.readFile('utf8')).trim();
+  } finally { await file.close(); }
 }
 
 function assertLoopbackHttp(endpoint: URL): void {

@@ -258,7 +258,7 @@ describe('BrowserGateway integration with mock CDP', () => {
     };
     const result = await gateway.fetchRenderedPage(requested, { timeoutMs: 1_000, maxBytes: 1_024 },
       { context: { agentId: 'fetcher', taskId: 'spa', leaseOwnerId: 'owner-spa', clientSessionId: 's1' } });
-    expect(opened).toEqual(['about:blank']);
+    expect(opened).toEqual([expect.stringMatching(/^about:blank#bg-fetch-[0-9a-f-]+$/)]);
     expect(navigations).toHaveLength(1);
     expect(navigations[0]).toMatchObject({ waitUntil: 'networkidle' });
     expect(navigations[0]!.timeoutMs).toBeLessThanOrEqual(1_000);

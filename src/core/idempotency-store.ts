@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { GatewayError } from '../errors.js';
 
 type State = 'queued' | 'accepted' | 'verified' | 'failed' | 'outcome_unknown';
-interface Receipt { state: State; fingerprint: string; updated: number; finished: number }
+interface Receipt { state: State; fingerprint: string; updated: number; finished: number; page: string | null }
 interface Entry { fingerprint: string; expiresAt: number; promise: Promise<unknown> }
 
 /** Operation results stay in RAM. Durable rows contain receipts and page ownership metadata. */
@@ -17,13 +17,36 @@ export class IdempotencyStore {
     this.db.exec(`CREATE TABLE IF NOT EXISTS receipts (
       id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
       updated INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS temporary_pages (ticket TEXT PRIMARY KEY, instance TEXT NOT NULL, page TEXT);
       CREATE TABLE IF NOT EXISTS page_owners (page TEXT PRIMARY KEY, owner TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS receipt_age ON receipts(updated);
       UPDATE receipts SET state='outcome_unknown', finished=1 WHERE state='accepted' AND finished=0;
       UPDATE receipts SET state='failed', finished=1 WHERE state='queued';`);
+    if (!this.db.prepare('PRAGMA table_info(receipts)').all().some(row => row['name'] === 'page')) {
+      this.db.exec('ALTER TABLE receipts ADD COLUMN page TEXT');
+    }
   }
 
   close(): void { this.db.close(); }
+
+  temporaryPages(): Array<{ ticket: string; instance: string; page: string | null }> {
+    return this.db.prepare('SELECT ticket, instance, page FROM temporary_pages').all().map(row => ({
+      ticket: String(row['ticket']), instance: String(row['instance']), page: row['page'] === null ? null : String(row['page'])
+    }));
+  }
+
+  reserveTemporaryPage(ticket: string, instance: string): void {
+    const inserted = this.db.prepare('INSERT INTO temporary_pages(ticket, instance) SELECT ?, ? WHERE (SELECT COUNT(*) FROM temporary_pages) < 4').run(ticket, instance);
+    if (!inserted.changes) throw new GatewayError('QUEUE_FULL', 'Temporary page limit reached; inspect temporaryPages in gateway status');
+  }
+
+  bindTemporaryPage(ticket: string, page: string): void {
+    this.db.prepare('UPDATE temporary_pages SET page=? WHERE ticket=?').run(page, ticket);
+  }
+
+  finishTemporaryPage(ticket: string): void {
+    this.db.prepare('DELETE FROM temporary_pages WHERE ticket=?').run(ticket);
+  }
 
   pageOwners(): Map<string, string> {
     const rows = this.db.prepare('SELECT page, owner FROM page_owners').all();
@@ -42,13 +65,17 @@ export class IdempotencyStore {
     return createHash('sha256').update(JSON.stringify([scope, key])).digest('hex');
   }
 
+  recordCreatedPage(scope: string, key: string, pageId: string): void {
+    this.db.prepare('UPDATE receipts SET page=? WHERE id=?').run(pageId, this.key(scope, key));
+  }
+
   receipt(scope: string, key: string) {
     const row = this.find(this.key(scope, key));
-    return row ? { state: row.state, finished: Boolean(row.finished), updatedAt: new Date(row.updated).toISOString() } : null;
+    return row ? { state: row.state, ...(row.page ? { pageId: row.page } : {}), finished: Boolean(row.finished), updatedAt: new Date(row.updated).toISOString() } : null;
   }
 
   private find(id: string): Receipt | undefined {
-    return this.db.prepare('SELECT fingerprint, state, updated, finished FROM receipts WHERE id=?').get(id) as unknown as Receipt | undefined;
+    return this.db.prepare('SELECT fingerprint, state, updated, finished, page FROM receipts WHERE id=?').get(id) as unknown as Receipt | undefined;
   }
 
   async run<T>(scope: string, key: string, fingerprint: string,

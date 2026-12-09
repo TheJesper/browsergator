@@ -40,6 +40,7 @@ export interface BrowserVersion {
 
 export interface BrowserConnectionStatus {
   connected: boolean;
+  browserInstanceId?: string;
   browserSessionId?: string;
   reconnectAttempts: number;
   reconnectTotal?: number;
@@ -151,7 +152,7 @@ export interface BrowserDriver {
   listTabs(): Promise<DriverTab[]>;
   createBrowserContext(): Promise<{ browserContextId: string }>;
   disposeBrowserContext(browserContextId: string): Promise<void>;
-  openTab(url: string, options?: OpenTabOptions): Promise<DriverTab>;
+  openTab(url: string, options?: OpenTabOptions, onCreated?: (pageId: string) => void): Promise<DriverTab>;
   closeTab(pageId: string): Promise<void>;
   navigate(pageId: string, url: string, options: NavigationOptions): Promise<NavigationResult>;
   click(pageId: string, locator: ElementLocator): Promise<InteractionResult>;

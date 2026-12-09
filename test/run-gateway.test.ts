@@ -66,6 +66,20 @@ describe('run-gateway launcher', () => {
     expect(await completion).toBe(37);
   }, 20_000);
 
+  it('recovers a crashed gateway child and stops on a clean exit', async () => {
+    const root = makeTempRoot();
+    mkdirSync(join(root, 'dist'));
+    writeFileSync(join(root, 'dist', 'index.js'), [
+      "const fs = require('node:fs');",
+      "if (!fs.existsSync('started')) { fs.writeFileSync('started', 'once'); process.exit(1); }",
+      "console.log('recovered');"
+    ].join('\n'));
+    const result = await runLauncher(root);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('recovered');
+    expect(result.stderr.match(/retry in/g)).toHaveLength(1);
+  }, 15_000);
+
   it('should exit non-zero with a build hint when dist/index.js is missing', async () => {
     const root = makeTempRoot();
 

@@ -1,5 +1,5 @@
 import { VERSION } from './version.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type { GatewayConfig } from './config.js';
 import { asGatewayError, GatewayError } from './errors.js';
@@ -78,6 +78,7 @@ export class BrowserGateway {
   readonly environment = new EnvironmentPolicy();
   private readonly ownedPages: Map<string, string>;
   private openingPages = 0;
+  private readonly activeFetches = new Set<string>();
   private readonly observed = new Set<string>();
   private lastVerified?: { action: string; at: string; pageId?: string; browserSessionId?: string };
   private lastFailure?: { action: string; code: string; at: string };
@@ -128,6 +129,7 @@ export class BrowserGateway {
       nodeVersion: process.version, memory: process.memoryUsage(),
       mutations: this.queue.status(), heavyReads: this.heavyReads.status(),
       lastVerified: this.lastVerified ?? null, lastFailure: this.lastFailure ?? null,
+      temporaryPages: this.idempotency.temporaryPages().map(row => ({ ticket: row.ticket, pageId: row.page, active: this.activeFetches.has(row.ticket) })),
       leases: this.leases.list().length,
       observedPages: new Set([
         ...this.consoleEvents.keys(),
@@ -203,7 +205,7 @@ export class BrowserGateway {
     });
   }
 
-  async openTab(url: string, metadata: MutationMetadata, options: OpenTabOptions = {}): Promise<DriverTab> {
+  async openTab(url: string, metadata: MutationMetadata, options: OpenTabOptions = {}, beforeCreate?: () => void, onCreated?: (pageId: string) => void): Promise<DriverTab> {
     const operation = async (accepted: () => void): Promise<DriverTab> => {
       this.policy.assertMutationAllowed(url, metadata.context.agentId);
       this.assertContextAccess(options.browserContextId, metadata.context.agentId);
@@ -212,8 +214,15 @@ export class BrowserGateway {
       }
       this.openingPages++;
       try {
+        beforeCreate?.();
         accepted();
-        const tab = await this.driver.openTab(url, options);
+        const created = (id: string) => {
+          if (metadata.idempotencyKey) {
+            this.idempotency.recordCreatedPage(JSON.stringify([metadata.context.agentId, metadata.context.taskId]), metadata.idempotencyKey, id);
+          }
+          onCreated?.(id);
+        };
+        const tab = await this.driver.openTab(url, options, created);
         this.ownedPages.set(tab.pageId, metadata.context.agentId);
         this.idempotency.setPageOwner(tab.pageId, metadata.context.agentId);
         await this.writeAudit('open_tab', 'success', metadata.context, tab.pageId, {
@@ -338,6 +347,7 @@ export class BrowserGateway {
       if (remaining <= 0) throw new GatewayError('WAIT_TIMEOUT', 'Rendered fetch deadline expired');
       return remaining;
     };
+    const ticket = randomUUID();
     let page: DriverTab | undefined;
     let leaseId: string | undefined;
     let operationErrorCode: string | undefined;
@@ -345,15 +355,34 @@ export class BrowserGateway {
     let cleanupFailure: GatewayError | undefined;
     let result: RenderedFetchResult | undefined;
     try {
-      const existingPageIds = new Set((await this.listTabs(metadata.context.agentId)).map((tab) => tab.pageId));
+      const prior = this.idempotency.temporaryPages().filter(row => !this.activeFetches.has(row.ticket));
+      const before = this.driver.status();
+      const tabs = await this.listTabs(metadata.context.agentId);
+      const existingPageIds = new Set(tabs.map(tab => tab.pageId));
+      const after = this.driver.status();
+      if (!after.connected || !after.browserInstanceId || before.browserSessionId !== after.browserSessionId) {
+        throw new GatewayError('BROWSER_DISCONNECTED', 'Temporary fetch requires a stable browser connection');
+      }
+      for (const row of prior) {
+        if (row.page && existingPageIds.has(row.page)) continue;
+        const marked = tabs.find(tab => tab.url === 'about:blank#bg-fetch-' + row.ticket);
+        if (marked) this.idempotency.bindTemporaryPage(row.ticket, marked.pageId);
+        else if (row.page || row.instance !== after.browserInstanceId) this.idempotency.finishTemporaryPage(row.ticket);
+      }
       remainingMs();
       // Attach and enable observation before the one requested navigation.
       // Ordinary open_tab keeps its existing behavior.
-      page = await this.openTab('about:blank', metadata);
+      const marker = 'about:blank#bg-fetch-' + ticket;
+      page = await this.openTab(marker, metadata, {}, () => {
+        if (after.browserSessionId !== this.driver.status().browserSessionId) throw new GatewayError('BROWSER_DISCONNECTED', 'Browser changed before temporary page creation');
+        this.idempotency.reserveTemporaryPage(ticket, after.browserInstanceId!);
+        this.activeFetches.add(ticket);
+      }, pageId => this.idempotency.bindTemporaryPage(ticket, pageId));
       if (existingPageIds.has(page.pageId)) {
         page = undefined; // Never close a target that existed before this request.
         throw new GatewayError('INTERNAL_ERROR', 'Temporary fetch did not create a distinct page');
       }
+      this.idempotency.bindTemporaryPage(ticket, page.pageId);
       const lease = await this.claimTab(page.pageId, metadata.context,
         Math.min(remainingMs(), this.config.maxLeaseTtlMs));
       leaseId = lease.leaseId;
@@ -451,6 +480,7 @@ export class BrowserGateway {
       if (page) {
         try {
           await this.closeTab(page.pageId, metadata);
+          this.idempotency.finishTemporaryPage(ticket);
         } catch (error) {
           cleanupFailure = new GatewayError(
             'INTERNAL_ERROR',
@@ -468,6 +498,7 @@ export class BrowserGateway {
           // silently overridden by a return or an earlier operation error.
         }
       }
+      this.activeFetches.delete(ticket);
     }
     if (cleanupFailure) throw cleanupFailure;
     if (operationFailure) throw operationFailure;

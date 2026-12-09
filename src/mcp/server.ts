@@ -49,7 +49,7 @@ export function createMcpServer(
     { name: 'browser-gateway', version: VERSION },
     {
       instructions:
-        'Use an explicit pageId for every operation on an existing page. fetch_rendered_page creates and closes its own temporary page from a URL. For every coordinated or audited operation, pass agentId, taskId, and leaseOwnerId; these identify the logical caller independently of the MCP client session. A single MCP client may contain multiple subagents. Never infer a current tab. Prefer run_atomic for short mutations and release explicit leases promptly. Rebind pages with list_tabs and verify_page after a generation change. For account or cookie changes across tabs, pass the same nonsecret accountScope on every related mutation. Supply an idempotencyKey and consult get_operation_receipt after a lost response.'
+        'Use an explicit pageId for every operation on an existing page. fetch_rendered_page creates and closes its own temporary page from a URL. For every coordinated or audited operation, pass agentId, taskId, and leaseOwnerId; these identify the logical caller independently of the MCP client session. A single MCP client may contain multiple subagents. Never infer a current tab. Recover a connection by listing tabs. Only open_tab for an intentional new tab and use a stable idempotencyKey. After a lost open_tab reply, get_operation_receipt can return the created pageId. Prefer run_atomic for short mutations and release explicit leases promptly. Rebind pages with list_tabs and verify_page after a generation change. For account or cookie changes across tabs, pass the same nonsecret accountScope on every related mutation. Supply an idempotencyKey and consult get_operation_receipt after a lost response.'
     }
   );
 
@@ -105,7 +105,7 @@ export function createMcpServer(
   server.registerTool(
     'open_tab',
     {
-      description: 'Open one individual Chrome tab. Optionally target an explicitly-created incognito browser context or a new window; never creates tab groups.',
+      description: 'Open one individual Chrome tab. Use a stable idempotencyKey for this creation and recover its pageId from the receipt after a lost reply. Optionally target an explicitly-created incognito browser context or a new window; never creates tab groups.',
       inputSchema: {
         url: z.string().url(),
         browserContextId: z.string().min(1).max(256).optional(),

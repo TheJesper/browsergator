@@ -192,6 +192,15 @@ describe('shared gateway failure boundaries', () => {
     expect(pair.map(r => r.status).sort()).toEqual([200, 503]);
     const id = pair.find(r => r.ok)!.headers.get('mcp-session-id')!;
     await Promise.all(pair.map(r => r.text()));
+    const controller = new AbortController();
+    const stream = await fetch(endpoint, { headers: { ...headers, accept: 'text/event-stream', 'mcp-session-id': id }, signal: controller.signal });
+    try {
+      expect(stream.status).toBe(200);
+      await new Promise(resolve => setTimeout(resolve, 600));
+      const status = await fetch(new URL('/status', endpoint), { headers });
+      expect((await status.json()).sessions).toBe(1);
+    } finally { controller.abort(); }
+
     await vi.waitFor(async () => {
       const status = await fetch(new URL('/status', endpoint), { headers });
       expect((await status.json()).sessions).toBe(0);
@@ -221,6 +230,68 @@ describe('shared gateway failure boundaries', () => {
     expect(gateway.operationReceipt('a', 'work', 'both')).toMatchObject({ state: 'outcome_unknown' });
   });
 
+  it('bounds unacknowledged temporary targets across retries and a gateway restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bg-temp-recover-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const db = join(dir, 'journal.sqlite');
+    const driver = new MockBrowserDriver([mockTab('human-draft')]);
+    const journal = () => new IdempotencyStore(undefined, undefined, Date.now, db);
+    const begin = async () => {
+      const gateway = new BrowserGateway(testConfig(), driver, new MemoryAuditLog(), journal());
+      await gateway.start();
+      return gateway;
+    };
+    let gateway = await begin();
+    const fetchPage = () => gateway.fetchRenderedPage('https://example.test/', { maxBytes: 1024, timeoutMs: 2000 }, { context });
+    const create = driver.openTab.bind(driver);
+    const opens = vi.spyOn(driver, 'openTab').mockImplementation(async url => {
+      await create(url);
+      throw new Error('lost createTarget response');
+    });
+    const close = vi.spyOn(driver, 'closeTab');
+    for (let i = 0; i < 4; i++) await expect(fetchPage()).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' });
+    await gateway.stop();
+    driver.reconnect();
+    gateway = await begin();
+    cleanup.push(() => gateway.stop());
+    for (let i = 0; i < 30; i++) await expect(fetchPage()).rejects.toMatchObject({ code: 'QUEUE_FULL' });
+    expect(opens).toHaveBeenCalledTimes(4);
+    expect(close).not.toHaveBeenCalled();
+    const reservations = gateway.status()['temporaryPages'] as Array<{pageId: string; active: boolean}>;
+    expect(reservations).toHaveLength(4);
+    expect(reservations.every(row => row.pageId && !row.active)).toBe(true);
+    // Simulate the confirmed removal of one individually identified abandoned page.
+    driver.tabs.delete(reservations[0]!.pageId);
+    await expect(fetchPage()).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' });
+    expect(opens).toHaveBeenCalledTimes(5);
+    expect(driver.tabs.has('human-draft')).toBe(true);
+  });
+
+  it('recovers the created page ID after restart without opening a second tab', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bg-open-receipt-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const db = join(dir, 'journal.sqlite');
+    const driver = new MockBrowserDriver([mockTab('other')]);
+    const opens = vi.spyOn(driver, 'openTab');
+    const create = () => new BrowserGateway(testConfig(), driver, new MemoryAuditLog(),
+      new IdempotencyStore(undefined, undefined, Date.now, db));
+    const args = { context, idempotencyKey: 'work-tab' };
+    const first = create();
+    await first.start();
+    const tab = await first.openTab('https://example.test/', args);
+    await first.stop();
+    driver.reconnect();
+    const next = create();
+    await next.start();
+    cleanup.push(() => next.stop());
+    expect(next.operationReceipt(context.agentId, context.taskId, 'work-tab')).toMatchObject({
+      pageId: tab.pageId, state: 'accepted', finished: true
+    });
+    await expect(next.openTab('https://example.test/', args)).rejects.toMatchObject({ code: 'OPERATION_RECORDED' });
+    expect((await next.listTabs()).some(item => item.pageId === tab.pageId)).toBe(true);
+    expect(opens).toHaveBeenCalledTimes(1);
+  });
+
   it('rotates serialized audit writes', async () => {
     const dir = await mkdtemp(join(tmpdir(),'bg-audit-')); cleanup.push(()=>rm(dir,{recursive:true,force:true}));
     const path=join(dir,'audit.jsonl');
@@ -236,6 +307,7 @@ describe('shared gateway failure boundaries', () => {
     const profile=join(dir,'existing profile'); await mkdir(profile);
     const args=chromeArguments('127.0.0.1',9222,profile,headless);
     expect(args).toContain('--user-data-dir='+profile);
+    expect(args.every(arg => arg.startsWith('--'))).toBe(true);
     expect(args.includes('--headless=new')).toBe(headless);
     expect(args.includes('--start-minimized')).toBe(!headless);
   });
