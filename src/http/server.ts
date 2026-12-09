@@ -30,7 +30,7 @@ export class GatewayHttpServer {
   constructor(
     private readonly gateway: BrowserGateway,
     private readonly config: GatewayConfig,
-    private readonly control?: GatewayControl,
+    private readonly control?: GatewayControl & { startBrowser?: () => Promise<boolean> },
     private readonly sessionLimits = { maximum: 128, idleMs: 30 * 60_000 }
   ) {
     this.app = createMcpExpressApp({ host: config.host });
@@ -74,7 +74,18 @@ export class GatewayHttpServer {
   private configureRoutes(): void {
     this.app.use(originValidation);
     this.app.get('/healthz', (_req, res) => {
-      res.json({ status: 'ok', service: 'browser-gateway', version: VERSION });
+      res.json({ status: 'ok', service: 'browser-gateway', version: VERSION,
+        browserConnected: this.gateway.driver.status().connected, manualBrowserStart: Boolean(this.control?.startBrowser) });
+    });
+    this.app.post('/control/browser/start', this.authenticate, async (req, res) => {
+      if (req.body?.confirm !== true) { res.status(400).json({ error: 'confirmation_required' }); return; }
+      if (!this.control?.startBrowser) { res.status(503).json({ error: 'start_unavailable' }); return; }
+      try {
+        const connected = await this.control.startBrowser();
+        res.status(connected ? 200 : 503).json({ connected });
+      } catch {
+        res.status(503).json({ connected: false });
+      }
     });
     this.app.get('/readyz', (_req, res) => {
       const connected = this.gateway.driver.status().connected;

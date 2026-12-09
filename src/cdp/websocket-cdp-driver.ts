@@ -647,7 +647,22 @@ export class WebSocketCdpDriver implements BrowserDriver {
     };
   }
 
+  async requestBrowserStart(): Promise<boolean> {
+    if (this.stopping || !this.launchOptions) return false;
+    if (this.status().connected) return true;
+    if (!await this.ensureDedicatedChrome(true)) return false;
+    // An earlier attach-only attempt may have raced the explicit launch.
+    await this.connectPromise?.catch(() => undefined);
+    await this.connect();
+    return this.status().connected;
+  }
+
+  private ensureDedicatedChrome(interactive: boolean): Promise<boolean> {
+    return ensureChrome({ ...this.launchOptions, port: portFromBrowserUrl(this.browserUrl), interactive });
+  }
+
   private async connect(): Promise<void> {
+    if (this.stopping || this.status().connected) return;
     if (this.connectPromise) return this.connectPromise;
     this.connectPromise = this.connectOnce().catch(error => {
       this.socket?.terminate();
@@ -659,17 +674,9 @@ export class WebSocketCdpDriver implements BrowserDriver {
   }
 
   private async connectOnce(): Promise<void> {
-    // Gateway owns its session: if the debug port is absent, launch our own dedicated
-    // Chrome (isolated profile) before attaching. Idempotent + single-flight — never
-    // spawns a second browser, never touches the user's normal profile.
+    // Most installations attach only. The designated launcher may opt into cold starts.
     if (this.launchOptions?.enabled) {
-      await ensureChrome({
-        port: portFromBrowserUrl(this.browserUrl),
-        ...(this.launchOptions.host ? { host: this.launchOptions.host } : {}),
-        ...(this.launchOptions.bin ? { bin: this.launchOptions.bin } : {}),
-        ...(this.launchOptions.profileDir ? { profileDir: this.launchOptions.profileDir } : {}),
-        ...(this.launchOptions.headless !== undefined ? { headless: this.launchOptions.headless } : {})
-      });
+      await this.ensureDedicatedChrome(false);
     }
 
     const controller = new AbortController();

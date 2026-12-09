@@ -21,6 +21,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:tray": "node scripts/build-tray.mjs",
     "dev": "tsx watch src/index.ts",
     "serve": "node scripts/run-gateway.mjs",
     "serve:dev": "node scripts/run-gateway.mjs --dev",

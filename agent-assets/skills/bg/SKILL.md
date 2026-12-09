@@ -50,31 +50,13 @@ page in front of you.
 Check the loopback gateway before restarting anything.
 
 - GET `http://127.0.0.1:8788/healthz` checks the HTTP service. If the connection is refused, check the gateway service.
-- GET `http://127.0.0.1:8788/readyz` checks Chrome. A 503 here is a reason to run the dedicated launcher below.
+- GET `http://127.0.0.1:8788/readyz` checks Chrome. A 503 means the browser is unavailable. The gateway retries the connection with backoff.
 - A 401 on /mcp means the gateway received the request and rejected its bearer. On Windows, Claude's configured headersHelper reads the current user's BROWSER_GATEWAY_TOKEN at each connection. Reconnect browser-gateway and retry list_tabs. An older session or isolated home can still have the previous static-header registration.
 - For immediate access from a session with stale credentials, start an MCP SDK client in the same PowerShell process where you set `$env:BROWSER_GATEWAY_TOKEN = [Environment]::GetEnvironmentVariable('BROWSER_GATEWAY_TOKEN', 'User')`. Use the loopback /mcp endpoint and list_tabs first. Keep the token out of output. See docs/CLIENT-COMPATIBILITY.md for the persistent configuration.
 
 ## If Chrome is down
 
-There is exactly ONE way to (re)start the shared Chrome. It is safe to run any number of times
-by any agent -- it does nothing if Chrome is already up (idempotent):
-
-```
-npm run chrome        # from the Browsergator repo
-# or, from anywhere:
-node <browsergator-repo>/scripts/launch-chrome.mjs
-```
-
-That launcher owns the correct profile (`<home>/.cache/browsergator/chrome-profile`), binds the
-loopback debug port, and starts Chrome detached and windowless. After it reports the port is up,
-the gateway reconnects automatically within a few seconds -- then retry `list_tabs`.
-
-Rules when the browser is down:
-- Run the launcher above. Never hand-roll a `chrome.exe --remote-debugging-port` command.
-- Never pass a different `--user-data-dir`. The profile is fixed and shared.
-- The gateway auto-reconnects; you do NOT restart the gateway to fix a browser outage.
-- If the launcher is missing, tell the user to run it from the Browsergator repo -- do not
-  substitute your own command.
+The gateway retries CDP connections automatically. Report browser unavailability while it recovers. Leave launching to the configured owner. When explicitly asked to start Chrome, use the Browsergator menu or the repository's `npm run chrome` launcher with the configured existing profile. Check `/readyz`, then retry `list_tabs`.
 
 ## Connection
 
@@ -124,6 +106,4 @@ close_tab { pageId }                       -> close ONLY tabs you should close
 - Do not close tabs other agents/users may be using unless asked.
 - Prefer opening your own tab for scratch work; close it when finished.
 - On prod hosts (`classify_environment` -> tier `prod`), treat writes as high-risk and confirm.
-- Never start or stop Chrome by hand. If it is down, run the ONE launcher above
-  (`npm run chrome`) -- never a custom `chrome --remote-debugging-port` command with a
-  different profile.
+- Keep the existing shared profile. Coordinate any explicit browser start with its designated owner.

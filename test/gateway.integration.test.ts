@@ -79,17 +79,28 @@ describe('BrowserGateway integration with mock CDP', () => {
   });
 
   it('does not hold reads behind a mutation', async () => {
-    driver.navigationDelayMs = 100;
+    let signalStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const navigate = driver.navigate.bind(driver);
+    vi.spyOn(driver, 'navigate').mockImplementationOnce(async (...args) => {
+      signalStarted();
+      await blocked;
+      return navigate(...args);
+    });
     const mutation = gateway.navigate(
       'p1',
       'https://slow.example/',
       { waitUntil: 'load', timeoutMs: 1_000 },
       { context: { agentId: 'a', taskId: '1', leaseOwnerId: 'owner-a', clientSessionId: 's1' } }
     );
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    const before = Date.now();
-    await gateway.snapshot('p1', 100);
-    expect(Date.now() - before).toBeLessThan(50);
+    await started;
+    try {
+      await gateway.snapshot('p1', 100);
+    } finally {
+      release();
+    }
     await mutation;
   });
 

@@ -10,6 +10,7 @@ import { testConfig } from './helpers/config.js';
 
 describe('Streamable HTTP MCP singleton', () => {
   const config = testConfig();
+  const startBrowser = vi.fn(async () => true);
   let driver: MockBrowserDriver;
   let gateway: BrowserGateway;
   let http: GatewayHttpServer;
@@ -17,11 +18,13 @@ describe('Streamable HTTP MCP singleton', () => {
   const clients: Array<{ client: Client; transport: StreamableHTTPClientTransport }> = [];
 
   beforeEach(async () => {
+    startBrowser.mockClear();
     driver = new MockBrowserDriver([mockTab('p1'), mockTab('p2')]);
     driver.navigationDelayMs = 50;
     gateway = new BrowserGateway(config, driver, new MemoryAuditLog());
     await gateway.start();
     http = new GatewayHttpServer(gateway, config, {
+      startBrowser,
       requestRestart: async () => ({ accepted: true, message: 'restart queued' })
     });
     const address = await http.listen(0);
@@ -32,6 +35,24 @@ describe('Streamable HTTP MCP singleton', () => {
     for (const { client } of clients.splice(0)) await client.close().catch(() => undefined);
     await http.close();
     await gateway.stop();
+  });
+
+  it('keeps status reads passive and starts Chrome only on a confirmed authenticated request', async () => {
+    const open = vi.spyOn(driver, 'openTab');
+    for (let i = 0; i < 30; i++) {
+      const health = await fetch(new URL('/healthz', endpoint));
+      expect(await health.json()).toMatchObject({ browserConnected: true, manualBrowserStart: true });
+    }
+    const url = new URL('/control/browser/start', endpoint);
+    const send = (confirm: boolean, token?: string) => fetch(url, { method: 'POST',
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ confirm }) });
+    expect((await send(true)).status).toBe(401);
+    expect((await send(false, config.token)).status).toBe(400);
+    expect(startBrowser).not.toHaveBeenCalled();
+    expect((await send(true, config.token)).status).toBe(200);
+    expect(startBrowser).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
   });
 
   it('rejects missing auth and reports readiness', async () => {

@@ -8,12 +8,11 @@ const schema = z.object({
   host: z.enum(['127.0.0.1', 'localhost', '::1']).default('127.0.0.1'),
   port: z.coerce.number().int().min(1).max(65535).default(8788),
   browserUrl: z.string().url().default('http://127.0.0.1:9222'),
-  /** Gateway owns its Chrome session: auto-launch a dedicated debuggable Chrome when the
-   *  debug port is absent, and self-heal after a crash. On by default. */
+  /** Reconnect to an existing browser by default. Unattended cold starts are opt-in. */
   autoLaunchChrome: z
     .union([z.boolean(), z.enum(['0', '1', 'true', 'false'])])
     .transform((v) => v === true || v === '1' || v === 'true')
-    .default(true),
+    .default(false),
   chromeBin: z.string().optional(),
   chromeProfile: z.string().optional(),
   chromeHeadless: z

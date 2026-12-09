@@ -30,7 +30,7 @@ See the [Windows and macOS hardening and rollout record](docs/HARDENING-2026-12.
 - A dedicated Chrome already listening on a loopback CDP URL
 - A long random bearer token
 
-By default the gateway can relaunch the dedicated Chrome using its existing profile. Set `BROWSER_GATEWAY_AUTO_LAUNCH_CHROME=0` when an external supervisor owns Chrome.
+The gateway reconnects to the dedicated Chrome by default. To let this gateway start Chrome after an outage, explicitly set `BROWSER_GATEWAY_AUTO_LAUNCH_CHROME=1` and designate it as the sole launcher.
 
 ## Install and run
 
@@ -67,7 +67,7 @@ node -e "const c=require('crypto');require('fs').writeFileSync('.env','BROWSER_G
 
 On Windows you may still use `scripts/run-gateway.ps1`, which now resolves Node from PATH (works with nvm4w, fnm, winget, Scoop) and delegates to the portable launcher. For a persistent service, see the deployment recipes (Windows Task Scheduler, macOS launchd, Linux systemd) in the client compatibility guide.
 
-By default the shared Chrome is **visible** -- you log in once and can watch what agents do.
+The default Chrome mode supports visible pages. Unattended launches request no startup window.
 For environments where nobody watches (CI, servers), headless is opt-in:
 
 ```text
@@ -103,28 +103,19 @@ Logs are quiet by default: while Chrome is not yet up the gateway prints a singl
 agent Chrome" notice, not one line per retry. Set `BROWSER_GATEWAY_LOG_LEVEL=debug` (or
 `BROWSER_GATEWAY_DEBUG=1`) to see per-attempt detail.
 
-### If the browser is down -- one command, any agent
+### Desktop menu
 
-The shared Chrome and gateway are meant to be always-on and self-healing. If the browser was
-closed, **any agent or user restarts it with one idempotent command** -- never hand-roll a
-`chrome --remote-debugging-port` line, and never point it at a different `--user-data-dir`
-(that creates a second, conflicting profile):
+On Windows the Browsergator icon lives in the notification area. On macOS it lives in the menu bar. Click **Copy MCP endpoint** to copy the local singleton URL for a client on this computer. The clipboard contains only the URL. Each client supplies its own configured credentials.
 
-```text
-npm run chrome     # safe to run anytime; does nothing if Chrome is already up
-```
+Build on the target OS with Rust 1.90+ and its platform toolchain using `npm run build:tray`. Open `dist/tray/Browsergator.exe` on Windows or `dist/tray/Browsergator.app` on macOS. For optional login startup, place a shortcut to the executable in your Windows Startup folder, or add the installed app under macOS Login Items. The macOS build uses local ad-hoc signing. Run one menu per user. Quitting the menu leaves browser jobs running.
 
-The launcher owns the correct profile (`<home>/.cache/browsergator/chrome-profile`) and starts
-Chrome detached and minimized in headful mode. The gateway reconnects with bounded backoff --
-you do NOT restart the gateway to recover from a browser outage. Confirm with:
+The menu reads gateway health every 30 seconds. **Refresh status** checks immediately. A connected browser indicates CDP connectivity. Verify an agent operation through MCP separately. **Start agent Chrome** becomes available when the gateway supports manual start and reports a disconnected browser. This explicit action can open a minimized window. Older gateways support status and copying the endpoint.
 
-```text
-curl http://127.0.0.1:9222/json/version     # Chrome debug port up
-curl http://127.0.0.1:8788/healthz          # gateway up (then a tool call shows browserConnected: true)
-```
+The menu defaults to `http://127.0.0.1:8788/mcp`. Override with `BROWSER_GATEWAY_URL` (loopback only), or with the gateway host and port environment variables. Manual start uses an absolute `BROWSER_GATEWAY_TOKEN_FILE` or the inherited `BROWSER_GATEWAY_TOKEN`. Restrict token file access to your user. For a Finder-launched menu on macOS, the existing bearer can also be supplied in `~/Library/Application Support/Browsergator/token` with mode 0600. The menu reads file credentials when you click Start.
 
-At logon both are started automatically by the OS services (see the client compatibility
-guide), so in normal use you never start anything by hand.
+### If Chrome is down
+
+Check `/healthz` for the gateway and `/readyz` for the browser. The gateway reconnects with backoff. When the designated operator wants Chrome running, use the menu or `npm run chrome` with the configured, existing agent profile. The unattended launcher requests no startup window. If CDP stays unavailable, inspect the gateway logs and the OS login tasks before attempting another start.
 
 ### Intranet login without manual steps (site auth)
 

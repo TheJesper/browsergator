@@ -283,6 +283,6 @@ if (dryRun) {
   console.log('\nUninstall complete. Only Browsergator assets were removed.');
 } else {
   console.log(`\nDone. ${clients.length} client(s) configured. Any agent can now use the shared browser.`);
-  console.log('Next: ensure the gateway + Chrome are running (npm run serve / npm run chrome),');
+  console.log('Next: check the gateway health and browser readiness,');
   console.log('then in your agent say "/bg" or "use the shared browser".');
 }

@@ -1,4 +1,5 @@
 node_modules/
+/tray/target/
 dist/
 coverage/
 .data/

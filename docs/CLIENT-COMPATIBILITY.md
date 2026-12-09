@@ -243,7 +243,7 @@ Only one gateway service should listen on port 8788. Client and adapter process 
 
 ## Persistent service (per OS)
 
-The gateway supervisor can recover the existing dedicated Chrome when its endpoint disappears. Configure a single gateway service under the user who owns the profile. An occupied but unresponsive CDP port enters reconnect backoff. Preserve the existing profile and persistent data path across releases. Set `BROWSER_GATEWAY_AUTO_LAUNCH_CHROME=0` when another supervisor owns Chrome.
+The gateway reconnects to the existing dedicated Chrome. The default `BROWSER_GATEWAY_AUTO_LAUNCH_CHROME=0` keeps a closed browser closed. If the gateway is the designated unattended launcher, opt in with `1`. Its headful launch requests no startup window. Chrome launch attempts from Browsergator processes sharing the same profile have a 60-second cooldown. An occupied, unresponsive CDP port enters reconnect backoff. Preserve the profile and persistent data path across releases. The [desktop menu](../README.md#desktop-menu) can request an explicit start.
 
 ### Windows — Task Scheduler
 

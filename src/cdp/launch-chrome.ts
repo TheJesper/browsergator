@@ -1,19 +1,13 @@
-// Auto-launch the DEDICATED agent Chrome that the gateway owns and proxies to.
-//
-// The gateway is a session-OWNING singleton: it does not assume a debuggable Chrome
-// already exists — it starts its own, with an isolated profile and remote debugging on
-// a loopback port, and never touches the user's normal browser/profile. Chrome 136+
-// (March 2025) ignores --remote-debugging-port on the default profile, so an isolated
-// --user-data-dir is mandatory.
-//
-// This is the reusable, server-side counterpart of scripts/launch-chrome.mjs so the
-// driver can ensure its own Chrome on connect and after a crash (self-healing).
+// Shared by the operator launcher and gateway. Start only the configured, existing
+// agent profile when explicitly requested or when unattended launch is enabled.
 
 import { createConnection } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { stat, writeFile } from 'node:fs/promises';
+import { SingletonLock } from '../core/singleton-lock.js';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { resolveChrome } from './chrome-paths.js';
 export { resolveChrome } from './chrome-paths.js';
@@ -22,7 +16,7 @@ import { log } from '../core/logger.js';
 export interface ChromeLaunchOptions {
   /** Debug port to open. Parsed from the gateway's browserUrl. */
   port: number;
-  /** Loopback host. Always 127.0.0.1 in practice. */
+  /** Loopback host. Brackets are added for IPv6 HTTP requests. */
   host?: string;
   /** Explicit Chrome/Edge/Chromium binary. Falls back to OS auto-detection. */
   bin?: string;
@@ -30,6 +24,8 @@ export interface ChromeLaunchOptions {
   profileDir?: string;
   /** Opt-in headless (e.g. CI). Default is a visible window you can log into. */
   headless?: boolean;
+  /** Explicit interactive starts may open a minimized window. */
+  interactive?: boolean;
   /** How long to wait for the debug port to come up before giving up (ms). */
   readyTimeoutMs?: number;
 }
@@ -38,7 +34,6 @@ const DEFAULT_HOST = '127.0.0.1';
 
 /** Single-flight guard: never spawn two Chromes when concurrent reconnects race. */
 let launchedChrome: ChildProcess | undefined;
-let earliestLaunch = 0;
 let launchInFlight: Promise<boolean> | undefined;
 
 export function defaultProfileDir(): string {
@@ -50,7 +45,7 @@ export async function debugPortAlive(host: string, port: number, timeoutMs = 1_5
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(`http://${host}:${port}/json/version`, { signal: controller.signal });
+      const res = await fetch(`http://${host.includes(':') ? `[${host}]` : host}:${port}/json/version`, { signal: controller.signal });
       return res.ok;
     } finally {
       clearTimeout(timer);
@@ -106,9 +101,8 @@ async function launchChrome(options: Required<Pick<ChromeLaunchOptions, 'port' |
   }
 
   const headless = options.headless ?? process.env['BROWSERGATOR_CHROME_HEADLESS'] === '1';
-  const args = chromeArguments(host, port, profileDir, headless);
-  if (Date.now() < earliestLaunch) return false;
-  earliestLaunch = Date.now() + 60_000;
+  const args = chromeArguments(host, port, profileDir, headless, options.interactive);
+  if (!await reserveChromeLaunch(profileDir)) return debugPortAlive(host, port);
   const child = spawn(chrome, args, { detached: true, stdio: 'ignore', windowsHide: true });
   launchedChrome = child;
   child.once('close', () => { if (launchedChrome === child) launchedChrome = undefined; });
@@ -127,7 +121,27 @@ async function launchChrome(options: Required<Pick<ChromeLaunchOptions, 'port' |
   return false;
 }
 
-export function chromeArguments(host: string, port: number, profileDir: string, headless: boolean): string[] {
+/** Coordinate independent CLI, logon and gateway processes for the same profile. */
+export async function reserveChromeLaunch(profileDir: string): Promise<boolean> {
+  const marker = resolve(profileDir) + '.browsergator-launch';
+  const lock = new SingletonLock(marker + '.lock');
+  try {
+    await lock.acquire();
+  } catch {
+    return false;
+  }
+  try {
+    const last = await stat(marker).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    if (last && Date.now() - last.mtimeMs < 60_000) return false;
+    await writeFile(marker, '', { mode: 0o600 });
+    return true;
+  } finally { await lock.release(); }
+}
+
+export function chromeArguments(host: string, port: number, profileDir: string, headless: boolean, interactive = false): string[] {
   return [
     `--remote-debugging-port=${port}`,
     `--remote-debugging-address=${host}`,
@@ -136,7 +150,7 @@ export function chromeArguments(host: string, port: number, profileDir: string, 
     '--no-default-browser-check',
     '--disable-features=Translate,MediaRouter',
     '--hide-crash-restore-bubble',
-    ...(headless ? ['--headless=new'] : ['--start-minimized'])
+    ...(headless ? ['--headless=new'] : [interactive ? '--start-minimized' : '--no-startup-window'])
   ];
 }
 

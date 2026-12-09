@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, utimes } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -8,11 +8,12 @@ import { BrowserGateway } from '../src/gateway.js';
 import { JsonlAuditLog, MemoryAuditLog } from '../src/core/audit-log.js';
 import { IdempotencyStore } from '../src/core/idempotency-store.js';
 import { PerTabFifo } from '../src/core/per-tab-fifo.js';
-import { chromeArguments } from '../src/cdp/launch-chrome.js';
+import { chromeArguments, reserveChromeLaunch } from '../src/cdp/launch-chrome.js';
 import { GatewayHttpServer } from '../src/http/server.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { MockBrowserDriver, mockTab } from './helpers/mock-browser-driver.js';
+import { loadConfig } from '../src/config.js';
 import { testConfig } from './helpers/config.js';
 
 const context = { agentId:'a', taskId:'work', leaseOwnerId:'attempt', clientSessionId:'original' };
@@ -20,6 +21,21 @@ const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const f of cleanup.reverse()) await f(); cleanup.length = 0; });
 
 describe('shared gateway failure boundaries', () => {
+  it('allows one launch reservation per profile across independent processes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bg-launch-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const profile = join(dir, 'profile');
+    const script = "import { reserveChromeLaunch } from './src/cdp/launch-chrome.ts'; console.log(await reserveChromeLaunch(process.argv[1]));";
+    const contenders = await Promise.all(Array.from({ length: 5 }, () =>
+      promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, profile], { windowsHide: true })
+    ));
+    expect(contenders.filter(result => result.stdout.trim() === 'true')).toHaveLength(1);
+    expect(await reserveChromeLaunch(profile)).toBe(false);
+    const expired = new Date(Date.now() - 61_000);
+    await utimes(profile + '.browsergator-launch', expired, expired);
+    expect(await reserveChromeLaunch(profile)).toBe(true);
+  }, 20_000);
+
   it('retains the outcome of an unacknowledged click across a gateway restart', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'bg-receipts-'));
     cleanup.push(() => rm(dir, {recursive:true, force:true}));
@@ -302,6 +318,12 @@ describe('shared gateway failure boundaries', () => {
     expect(await readFile(path+'.1','utf8')).toContain('next');
   });
 
+  it('requires an explicit setting for unattended Chrome starts', () => {
+    const env = { BROWSER_GATEWAY_TOKEN: 'test-token-of-sufficient-length' };
+    expect(loadConfig(env).autoLaunchChrome).toBe(false);
+    expect(loadConfig({ ...env, BROWSER_GATEWAY_AUTO_LAUNCH_CHROME: '1' }).autoLaunchChrome).toBe(true);
+  });
+
   it.each([false,true])('uses the existing profile and explicit headless=%s launch mode', async headless => {
     const dir=await mkdtemp(join(tmpdir(),'bg-args-')); cleanup.push(()=>rm(dir,{recursive:true,force:true}));
     const profile=join(dir,'existing profile'); await mkdir(profile);
@@ -309,6 +331,9 @@ describe('shared gateway failure boundaries', () => {
     expect(args).toContain('--user-data-dir='+profile);
     expect(args.every(arg => arg.startsWith('--'))).toBe(true);
     expect(args.includes('--headless=new')).toBe(headless);
-    expect(args.includes('--start-minimized')).toBe(!headless);
+    expect(args.includes('--start-minimized')).toBe(false);
+    expect(args.includes('--no-startup-window')).toBe(!headless);
+    const manual = chromeArguments('127.0.0.1', 9222, profile, headless, true);
+    expect(manual.includes('--start-minimized')).toBe(!headless);
   });
 });

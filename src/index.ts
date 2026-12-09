@@ -23,7 +23,7 @@ async function main(): Promise<void> {
   const siteAuth = resolveSiteAuth(config.siteAuth);
   const driver = new WebSocketCdpDriver(config.browserUrl, 15_000, {
     enabled: config.autoLaunchChrome,
-    host: '127.0.0.1',
+    host: new URL(config.browserUrl).hostname.replace(/^\[|\]$/g, ''),
     ...(config.chromeBin ? { bin: config.chromeBin } : {}),
     ...(config.chromeProfile ? { profileDir: config.chromeProfile } : {}),
     headless: config.chromeHeadless
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
     };
   };
 
-  const http = new GatewayHttpServer(gateway, config, { requestRestart });
+  const http = new GatewayHttpServer(gateway, config, { requestRestart, startBrowser: () => driver.requestBrowserStart() });
 
   process.once('SIGINT', () => void shutdown('SIGINT').finally(() => process.exit(0)));
   process.once('SIGTERM', () => void shutdown('SIGTERM').finally(() => process.exit(0)));
